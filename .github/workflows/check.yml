@@ -32,6 +32,14 @@ jobs:
       - name: Verify installation and removal
         shell: pwsh
         run: ./installer/verify.ps1
+      - name: Exercise the native window with offline data
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath .\target\release\DynamicIsland.exe -ArgumentList '--smoke-test' -WindowStyle Hidden -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            Get-Content (Join-Path $env:TEMP 'DynamicIsland.log') -ErrorAction SilentlyContinue
+            throw "Window self-test failed ($($p.ExitCode))"
+          }
       - name: Render offline previews
         shell: pwsh
         run: |

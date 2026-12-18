@@ -167,10 +167,18 @@ pub fn choose(hwnd: HWND) -> Result<Vec<PathBuf>> {
         Ok(out)
     }
 }
+// The shell parser can reject mixed separators accepted by Rust paths. Keep
+// non-Unicode names intact, and avoid the verbatim prefix added by canonicalize.
+fn shell_name(path: &Path) -> HSTRING {
+    let native: PathBuf = path.components().collect();
+    HSTRING::from(native.as_os_str())
+}
+
 pub fn object(path: &Path) -> Result<IDataObject> {
     unsafe {
-        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
-        item.BindToHandler(None, &BHID_DataObject)
+        let item: IShellItem = SHCreateItemFromParsingName(&shell_name(path), None)?;
+        let items: IShellItemArray = SHCreateShellItemArrayFromShellItem(&item)?;
+        items.BindToHandler(None, &BHID_DataObject)
     }
 }
 pub fn drag(hwnd: HWND, path: &Path) -> bool {
@@ -184,7 +192,7 @@ pub fn drag(hwnd: HWND, path: &Path) -> bool {
 pub fn thumbnail(path: &Path) -> Option<tiny_skia::Pixmap> {
     unsafe {
         let item: IShellItemImageFactory =
-            SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
+            SHCreateItemFromParsingName(&shell_name(path), None).ok()?;
         let bitmap = item
             .GetImage(SIZE { cx: 112, cy: 112 }, SIIGBF_BIGGERSIZEOK)
             .ok()?;

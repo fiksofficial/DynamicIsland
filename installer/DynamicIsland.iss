@@ -33,7 +33,6 @@ OutputBaseFilename=DynamicIsland-Setup
 WizardStyle=modern
 Compression=lzma2
 SolidCompression=yes
-AppMutex=DynamicIsland.SingleInstance
 CloseApplications=no
 RestartApplications=no
 ChangesAssociations=no
@@ -58,6 +57,14 @@ Name: "{autodesktop}\Dynamic Island"; Filename: "{app}\DynamicIsland.exe"; Tasks
 Filename: "{app}\DynamicIsland.exe"; Description: "{cm:LaunchProgram,Dynamic Island}"; Flags: nowait postinstall skipifsilent unchecked
 
 [Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if FileExists(ExpandConstant('{app}\DynamicIsland.exe')) and
+     CheckForMutexes('DynamicIsland.SingleInstance') then
+    Result := FmtMessage(SetupMessage(msgSetupAppRunningError), ['Dynamic Island']);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   RunKey, Value, Installed: String;
