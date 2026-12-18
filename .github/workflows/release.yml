@@ -5,42 +5,60 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   release:
     runs-on: windows-latest
+    permissions:
+      contents: write
     env:
       TAG: ${{ github.ref_name }}
+      ISLAND_REPOSITORY: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v5
-
-      - uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: 8.0.x
-
-      - name: Publish
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Verify release version
         shell: pwsh
-        run: >
-          dotnet publish -c Release -r win-x64 --self-contained true
-          -p:PublishSingleFile=true
-          -p:IncludeNativeLibrariesForSelfExtract=true
-          -p:EnableCompressionInSingleFile=true
-          -p:DebugType=none
-          -p:Version=$($env:TAG.TrimStart('v'))
-          -o out
-
-      - name: Create release
+        run: |
+          $meta = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
+          $version = $meta.packages[0].version
+          if ($env:TAG -cne "v$version" -or $env:TAG -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "The tag must match Cargo.toml (v$version)"
+          }
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - name: Build per-user installer
+        shell: pwsh
+        run: ./installer/build.ps1 -FetchCompiler
+      - name: Verify installation and removal
+        shell: pwsh
+        run: ./installer/verify.ps1
+      - name: Upload the tested version
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          git fetch origin "+refs/tags/${env:TAG}:refs/tags/${env:TAG}"
+          $exe = 'target/release/DynamicIsland.exe'
+          $setup = 'target/installer/DynamicIsland-Setup.exe'
+          @($exe, $setup) | ForEach-Object {
+            $digest = (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$digest  $(Split-Path -Leaf $_)"
+          } | Set-Content SHA256SUMS.txt -Encoding ascii
+          $ref = "refs/tags/$env:TAG"
           $notes = @()
-          if ((git cat-file -t $env:TAG) -eq 'tag') { $notes = @(git tag -l --format='%(contents)' $env:TAG) }
+          if ((git cat-file -t $ref) -eq 'tag') {
+            $notes = @(git for-each-ref --format='%(contents)' $ref)
+          }
+          $options = @('--generate-notes')
           if ("$notes".Trim()) {
             $notes | Set-Content notes.md -Encoding utf8
-            gh release create $env:TAG out/DynamicIsland.exe --title "Dynamic Island $env:TAG" --notes-file notes.md
-          } else {
-            gh release create $env:TAG out/DynamicIsland.exe --title "Dynamic Island $env:TAG" --generate-notes
+            $options = @('--notes-file', 'notes.md')
           }
+          gh release create $env:TAG $exe $setup SHA256SUMS.txt --verify-tag --title "Dynamic Island $env:TAG" @options

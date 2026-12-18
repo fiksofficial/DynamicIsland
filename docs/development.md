@@ -1,116 +1,111 @@
-# Сборка из исходников
+# Сборка и проверка Rust-версии
 
-Нужен [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0).
+## Подготовка среды
 
-```bash
-git clone https://github.com/mihailkotovski/DynamicIsland.git
-cd DynamicIsland
-dotnet run -c Release
-```
+Для сборки под Windows x64 установите [Git](https://git-scm.com/), [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) с компонентами разработки классических приложений на C++, компилятором MSVC для x64 и Windows SDK, затем [Rust через rustup](https://rustup.rs/). Выберите стабильный набор инструментов `x86_64-pc-windows-msvc`. Для проверок нужны компоненты `rustfmt` и `clippy`.
 
-## Сборка одного EXE со встроенным .NET
-
-```bash
-dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:DebugType=none -o publish
-```
-
-## Проверки
+Откройте PowerShell и проверьте окружение.
 
 ```powershell
-dotnet run --project Tests/DynamicIsland.Tests.csproj -c Release
+rustc -vV
+rustup component add rustfmt clippy
+git clone --branch rewrite/rust https://github.com/fiksofficial/DynamicIsland.git
+cd DynamicIsland
+cargo build --release --locked
 ```
 
-Проверяются таймер и приоритет звонка, выбор монитора, откат обновления, отслеживание операций, поиск текста с имитацией HTTP, караоке, микшер и разметка WPF. Аргументы `-- --render --devices` дополнительно сохраняют PNG в папке сборки тестов и проверяют обнаружение устройств и подписку на громкость без изменения звука.
+В выводе `rustc -vV` поле `host` должно содержать `x86_64-pc-windows-msvc`. Если компоновщик не находит `link.exe` или библиотеки Windows, проверьте компоненты MSVC и Windows SDK и повторите сборку из Developer PowerShell для Visual Studio.
 
-## Выпуск новой версии
+Результат при стандартных настройках Cargo — `target\release\DynamicIsland.exe`. Кадры устройств и манифест с поддержкой Per-Monitor DPI Awareness V2 уже внутри файла. Для текста и системных значков используются шрифты Windows, в том числе Segoe UI. Можно скопировать EXE в отдельную папку. Для обновления из приложения потребуется право записи в эту папку.
 
-Релиз собирает GitHub Actions ([release.yml](../.github/workflows/release.yml)) — замените X.Y.Z на номер новой версии.
+## Установщик
 
-```bash
-git tag -a vX.Y.Z -m "- Страница обновления
-- Кольцо загрузки в пилюле"
-git push origin vX.Y.Z
+После сборки EXE запустите из корня проекта в PowerShell команду `.\installer\build.ps1 -FetchCompiler`. Скрипт загрузит [Inno Setup](https://jrsoftware.org/isinfo.php) из пакета Tools.InnoSetup 6.7.3 на NuGet, сверит SHA-256 и распакует компилятор в каталог сборки. Если компилятор уже установлен, укажите его путь через `-Compiler 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'`.
+
+Готовый файл — `target\installer\DynamicIsland-Setup.exe`. Скрипт учитывает `CARGO_TARGET_DIR`. Номер версии берётся из Cargo.toml. Языки мастера — русский и английский. В установочную папку попадут EXE, описание конфиденциальности и сведения об используемых материалах. Удаление сохраняет настройки и убирает только ссылку автозапуска на этот экземпляр приложения.
+
+Скрипт `.\installer\verify.ps1` во временной папке проверяет установку, регистрацию в Windows, совпадение SHA-256 и удаление. Он предназначен для чистой учётной записи без установленной копии. В Windows CI он выполняется после сборки пакета.
+
+## Автоматические проверки
+
+Выполните из корня репозитория.
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --release --locked
 ```
 
-Сообщение тега становится описанием релиза, а его строки, начатые с `- `, остров показывает на странице обновления под «Что нового» (не больше шести). У тега без сообщения описание пишет GitHub, и списка на странице не будет.
+Тесты охватывают таймер и приоритет звонка, выбор монитора, жесты, анализ звука, обработку текста песен и прогноза, состояние записи OBS, QR-коды и откат обновления. На Windows дополнительно проверяются отрисовка экранов и границы элементов управления при нескольких масштабах.
 
-## Шрифты
+Для проверки собранного приложения войдите в обычный сеанс Windows с рабочим столом. PowerShell может сразу вернуть управление после запуска графического EXE, поэтому для коротких проверок удобно использовать `Start-Process -Wait`.
 
-Текст и часть системных значков используют SF Pro и SF Symbols. Файлы лежат в [Fonts](../Fonts/) и встраиваются в exe при сборке. Шрифт и символы принадлежат Apple и распространяются на условиях её лицензии. Без этих файлов текст рисуется Segoe UI, а значки из шрифта недоступны. Иконки строк меню и настроек рисуются векторно и от шрифта не зависят.
+```powershell
+$exe = (Resolve-Path .\target\release\DynamicIsland.exe).Path
+$check = Start-Process -FilePath $exe -ArgumentList '--smoke-test' -Wait -PassThru
+if ($check.ExitCode -ne 0) { throw "Ошибка проверки окна. Код $($check.ExitCode)" }
 
-## Модели наушников
-
-Наушники и колонка в уведомлении о заряде — кадры поворота готовых 3D-моделей с [Sketchfab](https://sketchfab.com), отрендеренные в Blender: по 81 кадру через 2° в [Gadgets](../Gadgets/), они тоже встраиваются в exe. Модели распространяются по лицензии [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/):
-
-- вкладыши — [«AirPods (3ᵉ génération)»](https://sketchfab.com/3d-models/airpods-3e-generation-ed331e742ab944e683dcddd59ab0713e), автор [polyman](https://sketchfab.com/Polyman_3D); кейс убран;
-- накладные — [«Airpods max sky blue»](https://sketchfab.com/3d-models/airpods-max-sky-blue-3d0643db08fc4ef89bda55a74077ece4), автор [polyman](https://sketchfab.com/ely.haddad); перекрашены в серебро;
-- колонка — [«JBL Charge 3 speaker»](https://sketchfab.com/3d-models/jbl-charge-3-speaker-661f85fe3e4048f59785b2a75ffa52f8), автор [Aleksei Rozumnyi](https://sketchfab.com/Aleksei.Rozumnyi).
-
-Чтобы перерендерить кадры, скачайте модель в glTF, распакуйте и запустите Blender 5 (кадры сделаны в 5.2):
-
-```bash
-blender --background --factory-startup --python Gadgets/render.py -- путь/к/scene.gltf earbuds Gadgets/Earbuds.png
+Start-Process -FilePath $exe -ArgumentList '--render target\screens --scale 1.5' -Wait
+Start-Process -FilePath $exe -ArgumentList '--devices target\devices.json' -Wait
+Get-Content .\target\devices.json
 ```
 
-Вместо `earbuds` — `headphones` или `speaker`; поза покоя, свет и экспозиция каждой модели заданы в начале скрипта.
-
-## Отладка
-
-```bash
-DynamicIsland.exe --view MediaBig
-DynamicIsland.exe --timer 90
-DynamicIsland.exe --headset 70 --view Headset
-```
-
-`--view` закрепляет одно состояние острова (`Idle`, `Mixer`, `Modes`, `Activities`, `Activity`, `Karaoke`, `Media`, `Timer`, `Record`, `Volume`, `Charge`, `Headset`, `Focus`, `Toast`, `Notice`, `MediaBig`, `IdleBig`, `TimerBig`, `TimerSet`, `RecordBig`, `RecordSet`, `Menu`, `Settings`, `Lyrics`, `Look`, `Shelf`, `Weather`, `Place`, `Qr`, `Update`, `Loading`), `--timer` сразу запускает отсчёт на указанное число секунд, `--headset` показывает уведомление о заряде наушников с указанным процентом (`--gadget Headphones` или `Speaker` меняет модель).
-
-Необработанные ошибки пишутся в `%TEMP%\DynamicIsland.log`.
-
-## Как устроено
-
-<details>
-<summary>Какой файл за что отвечает</summary>
-
-| Файл | За что отвечает |
+| Режим | Что проверяет |
 | --- | --- |
-| `MainWindow.xaml`, `MainWindow.xaml.cs` | Разметка всех состояний острова; окно, выбор состояния и переход к нему |
-| `MainWindow.Shape.cs`, `MainWindow.Transitions.cs` | Форма острова и пузыря; переходы между состояниями (страницы меню сдвигаются вбок, строки въезжают по очереди) |
-| `MainWindow.Pointer.cs` | Указатель и жесты |
-| `MainWindow.Media.cs`, `MainWindow.Seek.cs`, `MainWindow.Lyrics.cs` | Плеер: трек, обложка и полоски, перемотка, текст песни |
-| `MainWindow.Timer.cs`, `MainWindow.Shelf.cs`, `MainWindow.Menu.cs` | Таймер и пузырь, полка, меню со страницами настроек, оформления и обновления |
-| `MainWindow.Bass.cs`, `BassMotion.cs`, `BassMascot.cs` | Положение и анимация кота Баса, реакция на ритм, отрисовка ушей и мордочки |
-| `MainWindow.Status.cs`, `MainWindow.Notices.cs` | Часы, громкость, зарядка, наушники, «Не беспокоить»; уведомления |
-| `MainWindow.Headset.cs` | Уведомление о заряде наушников при подключении и низком заряде |
-| `Spring.cs` | Пружина, на которой построено каждое движение |
-| `FrameLoop.cs`, `DelayedAction.cs`, `Motion.cs`, `Visuals.cs` | Покадровый цикл, отложенное действие и общие помощники анимации и рисования |
-| `Goo.cs` | Чёрное тело острова: пилюля, пузырь и перемычка, которая тянется между ними и рвётся; ободок и его вспышки, пока звонит таймер |
-| `Squircle.cs` | Контур со сглаженными углами: скругление плавно выходит из прямой, как у Apple |
-| `Icon.cs`, `MenuArt.cs` | Векторные иконки меню оживают при открытии и наведении на строку. Они учитывают настройку анимаций Windows. Для системных индикаторов используются SF Symbols с переходами между состояниями громкости, Wi-Fi и VPN |
-| `MediaService.cs`, `CoverPalette.cs` | Текущий трек через системную медиасессию (GSMTC), выбор между несколькими приложениями; цвета из обложки |
-| `Cover.cs` | Обложка: новая выталкивает старую в сторону, куда листается плейлист |
-| `Skip.cs` | Треугольники кнопок «назад» и «вперёд», которые сдвигаются на одно место по нажатию |
-| `SourceApp.cs` | Приложение, в котором играет музыка: переход к его окну, имя, его процессы |
-| `LyricsService.cs`, `LyricsCatalogues.cs`, `KaraokeView.xaml` | Поиск, кеш и синхронизация текста, полный текст с перемоткой |
-| `MixerView.xaml`, `AudioService.cs` | Общий уровень, звук процессов и события громкости |
-| `ModesView.xaml`, `Native.Displays.cs`, `MainWindow.Display.cs` | Экран, режимы, скрытие за краем |
-| `ActivitiesView.xaml`, `ActivityService.cs`, `MainWindow.Activities.cs` | Прогресс файловых операций и загрузок |
-| `IslandStyles.xaml` | Общие стили, цвета и шаблоны элементов управления |
-| `Lyric.cs` | Строка текста в плеере, которая заливается светом, пока её поют; точки на проигрышах |
-| `MainWindow.PointerLyric.cs`, `PointerLyric.cs` | Строка у курсора: летает рядом с указателем в перспективе; рисуется в небольшом прозрачном окне WPF, буквы используют фрагменты общей картинки строки |
-| `DesktopComposition.cs` | Слой системного композитора для стеклянного фона |
-| `SpectrumService.cs`, `SpectrumAnalyzer.cs` | Захват вывода звука и разложение по частотам |
-| `Equalizer.cs`, `Aura.cs` | Полоски и подсветка плеера |
-| `AudioService.cs`, `CoreAudio.cs` | Громкость — общая и отдельного приложения — и смена устройства вывода; объявления интерфейсов Core Audio |
-| `Headset.cs` | Заряд Bluetooth-наушников |
-| `Gadget.cs` | Наушники и колонка в уведомлении о заряде: кадр поворота по углу из листов в `Gadgets`, соседний подмешивается для плавности |
-| `NetworkService.cs` | Состояние сети и VPN |
-| `MainWindow.Record.cs`, `ObsService.cs` | Запись OBS в острове и пузыре; связь с OBS по WebSocket: подключение с паролем из настроек OBS, состояние записи, сцена, команды |
-| `MainWindow.Weather.cs`, `WeatherService.cs` | Погода в раскрытых часах и на своей странице; место от Windows, прогноз с Open-Meteo |
-| `MainWindow.Qr.cs`, `QrReader.cs`, `AreaPicker.cs` | QR-код с экрана: снимок всех мониторов или обведённой области и разбор библиотекой ZXing.Net; результат в буфер и в уведомление |
-| `Countdown.cs`, `Alarm.cs`, `Ring.cs`, `Digits.cs` | Отсчёт, звонок, кольцо и перелистывание цифр |
-| `Settings.cs`, `Autostart.cs`, `Toggle.cs` | Настройки и оформление из меню, автозапуск, переключатель |
-| `Updater.cs` | Проверка последнего релиза на GitHub, загрузка exe и замена им запущенного |
-| `RowList.cs` | Строки меню и подсветка, которая перетекает между ними за курсором |
-| `Native.cs` | Win32: поверх всех окон, полноэкранный режим, батарея, клавиши громкости и треков |
+| `--smoke-test` | Открывает настоящее окно, отправляет сообщения в его собственную очередь, проходит через меню, таймер, оформление и настройки, проверяет ввод города и завершается. Использует тестовые данные |
+| `--render ПАПКА --scale 1.5` | Сохраняет прозрачные PNG всех состояний из `View::ALL` и отдельный `Bass.png`. Масштаб по умолчанию равен 1. Снимки строятся тем же кодом, который рисует окно |
+| `--devices ФАЙЛ` | Записывает JSON с количеством экранов и их DPI, доступностью аудиовыхода и подписки на изменение громкости, количеством аудио- и медиасеансов, наличием батареи и поддержкой чтения режима «Не беспокоить». Громкость не меняется |
 
-</details>
+В JSON значение `null` у счётчика означает, что получить сведения не удалось. Значение `0` означает, что запрос удался и список пуст. Ошибки приложения можно искать в `%TEMP%\DynamicIsland.log`.
+
+## Отладка интерфейса
+
+```powershell
+.\target\release\DynamicIsland.exe --demo
+.\target\release\DynamicIsland.exe --view MediaBig
+.\target\release\DynamicIsland.exe --view Headset --headset 70 --gadget Speaker
+```
+
+Запускайте примеры по одному. В `--demo` можно открывать меню и перематывать демонстрационный трек. Для выхода нажмите правой кнопкой и выберите «Закрыть остров». Параметр `--view` фиксирует конкретное состояние, клик левой кнопкой закрывает окно. Все имена состояний перечислены в [`src/app.rs`](../src/app.rs). Для `--gadget` доступны `Earbuds`, `Headphones` и `Speaker`.
+
+Для проверки настоящего сигнала закройте работающий экземпляр и запустите `DynamicIsland.exe --timer 90`. Это обычный запуск с системными службами и таймером на 90 секунд. Сам по себе параметр `--headset` тоже не переводит приложение в деморежим.
+
+### Что проверить вручную перед выпуском
+
+- Включите два плеера, переключите источник через Ctrl + колесо и проверьте, как меняется громкость приложения и всей системы. Проверьте перемотку в плеере с поддержкой этой команды.
+- Подключите Bluetooth-наушники, смените устройство вывода. Проверьте индикацию заряда на устройстве, которое передаёт эти данные Windows.
+- На мониторах с разным масштабом проверьте привязку к активному окну и скрытие поверх полноэкранного приложения.
+- Перетащите тестовый файл на полку и с неё в другую папку. Убедитесь, что оригинал остался на месте. Проверьте распознавание известного QR-кода в выделенной области.
+- При включённом сервере WebSocket OBS запишите короткий тестовый ролик с паузой, затем проверьте переход в папку с видео через уведомление.
+- Проверьте выбор города при отключённой геолокации и поведение острова без сети.
+
+## Где что находится
+
+| Код | Назначение |
+| --- | --- |
+| [`src/app.rs`](../src/app.rs), [`config.rs`](../src/config.rs), [`motion.rs`](../src/motion.rs) | Состояния, приоритеты, таймер, настройки и жесты |
+| [`src/ui/`](../src/ui/) | Программная отрисовка с tiny-skia и ab_glyph, области нажатия, плеер, меню и тестовые кадры |
+| [`src/windows/runtime.rs`](../src/windows/runtime.rs), [`window.rs`](../src/windows/window.rs), [`graphics.rs`](../src/windows/graphics.rs) | Очередь сообщений Win32, позиционирование, прозрачные окна и вывод пикселей |
+| [`src/windows/services.rs`](../src/windows/services.rs) | Фоновые задачи и передача результатов в поток интерфейса |
+| [`src/windows/media.rs`](../src/windows/media.rs), [`audio.rs`](../src/windows/audio.rs), [`src/spectrum.rs`](../src/spectrum.rs) | Медиасессии Windows, Core Audio, WASAPI и частотный анализ |
+| [`src/lyrics.rs`](../src/lyrics.rs), [`weather.rs`](../src/weather.rs), [`obs.rs`](../src/obs.rs) | Подбор синхронного текста, прогноз погоды и клиент OBS WebSocket v5 |
+| [`src/activity.rs`](../src/activity.rs), [`src/windows/shelf.rs`](../src/windows/shelf.rs), [`qr.rs`](../src/windows/qr.rs) | Прогресс операций, обмен файлами через OLE и распознавание QR |
+| [`src/update.rs`](../src/update.rs), [`src/windows/instance.rs`](../src/windows/instance.rs) | Проверка релиза, замена EXE и передача управления новой версии |
+
+## Обновления
+
+Версия приложения берётся из [`Cargo.toml`](../Cargo.toml). В локальной сборке по умолчанию проверяются релизы `fiksofficial/DynamicIsland`. Для другого репозитория установите переменную среды `ISLAND_REPOSITORY` в формате `владелец/репозиторий` **до сборки**. В GitHub Actions значение берётся из `github.repository`.
+
+[Процесс выпуска](../.github/workflows/release.yml) запускается для тегов вида `vX.Y.Z`. Номер тега должен соответствовать версии пакета. Для списка «Что нового» приложение читает первые шесть строк описания релиза, начинающихся с `- `.
+
+Остров предлагает только более новую стабильную версию. Для установки нужен файл `DynamicIsland.exe` с ожидаемым адресом в выбранном репозитории, размером до 128 МиБ и метаданными `sha256`. После загрузки проверяются размер, заголовок `MZ` и контрольная сумма. Резервная копия сохраняется до подтверждения от новой версии, что она вывела первый кадр. Если замена или запуск завершаются ошибкой, приложение пытается вернуть прежний EXE.
+
+## Графические материалы
+
+В [`Gadgets/`](../Gadgets/) сохранены три листа из исходного проекта. Каждый лист содержит 81 кадр поворота с шагом 2°. Кадры подготовлены в Blender. Исходные модели на Sketchfab распространяются по [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+| Файл | Модель и автор | Изменения модели |
+| --- | --- | --- |
+| [`Earbuds.png`](../Gadgets/Earbuds.png) | [AirPods (3ᵉ génération)](https://sketchfab.com/3d-models/airpods-3e-generation-ed331e742ab944e683dcddd59ab0713e) · [polyman](https://sketchfab.com/Polyman_3D) | Убран кейс |
+| [`Headphones.png`](../Gadgets/Headphones.png) | [Airpods max sky blue](https://sketchfab.com/3d-models/airpods-max-sky-blue-3d0643db08fc4ef89bda55a74077ece4) · [polyman](https://sketchfab.com/ely.haddad) | Наушники перекрашены в серебристый цвет |
+| [`Speaker.png`](../Gadgets/Speaker.png) | [JBL Charge 3 speaker](https://sketchfab.com/3d-models/jbl-charge-3-speaker-661f85fe3e4048f59785b2a75ffa52f8) · [Aleksei Rozumnyi](https://sketchfab.com/Aleksei.Rozumnyi) | — |

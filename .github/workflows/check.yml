@@ -1,0 +1,49 @@
+name: Windows
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    env:
+      ISLAND_REPOSITORY: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - name: Build per-user installer
+        shell: pwsh
+        run: ./installer/build.ps1 -FetchCompiler
+      - name: Verify installation and removal
+        shell: pwsh
+        run: ./installer/verify.ps1
+      - name: Render offline previews
+        shell: pwsh
+        run: |
+          $argsForApp = '--render', 'snapshots', '--scale', '1.5'
+          $p = Start-Process -FilePath .\target\release\DynamicIsland.exe -ArgumentList $argsForApp -WindowStyle Hidden -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Renderer failed ($($p.ExitCode))" }
+          if ((Get-ChildItem snapshots -Filter '*.png').Count -lt 32) { throw 'Missing views' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DynamicIsland-windows-x64
+          if-no-files-found: error
+          path: |
+            target/release/DynamicIsland.exe
+            target/installer/DynamicIsland-Setup.exe
+            snapshots/*.png

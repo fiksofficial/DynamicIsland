@@ -1,23 +1,12 @@
-# Build output
-bin/
-obj/
-publish/
-
-# WPF markup-compile leftovers
-*_wpftmp.csproj
-
-# IDE / user state
+/target/
+/snapshots/
+/DynamicIsland.exe
 .vs/
 .vscode/
 .idea/
-*.user
+*.pdb
 *.suo
-*.DotSettings.user
-
-# Claude Code local state
-.claude/
-
-# OS noise
+*.user
 Thumbs.db
 Desktop.ini
 .DS_Store

@@ -1,12 +1,9 @@
 * text=auto
-
-*.cs    text diff=csharp
-*.xaml  text
-*.csproj text
+*.rs text eol=lf diff=rust
+*.toml text eol=lf
+Cargo.lock text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
 *.manifest text
-
-*.otf binary
-*.ttf binary
 *.png binary
 *.ico binary
-*.gif binary
