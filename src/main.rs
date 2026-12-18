@@ -28,6 +28,7 @@ fn run() -> Result<(), String> {
             .find(|v| v[0] == name)
             .map(|v| v[1].as_os_str())
     };
+    validate_outputs(&args)?;
     if let Some(dir) = arg("--render") {
         let scale = arg("--scale")
             .and_then(|n| n.to_str()?.parse::<f32>().ok())
@@ -42,5 +43,37 @@ fn run() -> Result<(), String> {
     #[cfg(not(windows))]
     {
         Err("Приложению требуется Windows 10 или 11".into())
+    }
+}
+
+// A typo in a diagnostic invocation must not start the normal networked application.
+fn validate_outputs(args: &[OsString]) -> Result<(), String> {
+    for (i, option) in args.iter().enumerate() {
+        if (option == "--devices" || option == "--render")
+            && args
+                .get(i + 1)
+                .is_none_or(|arg| arg.is_empty() || arg.to_string_lossy().starts_with("--"))
+        {
+            return Err(format!(
+                "Для {} укажите путь для сохранения",
+                option.to_string_lossy()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_diagnostics_path_does_not_fall_through_to_normal_startup() {
+        for name in ["--devices", "--render"] {
+            assert!(validate_outputs(&[name.into()]).is_err());
+            assert!(validate_outputs(&[name.into(), "--demo".into()]).is_err());
+            assert!(validate_outputs(&[name.into(), "папка с пробелами".into()]).is_ok());
+        }
+        assert!(validate_outputs(&[]).is_ok());
     }
 }

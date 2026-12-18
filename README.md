@@ -2,6 +2,8 @@
 
 Остров у верхнего края экрана показывает текущий трек, время до конца таймера и состояние записи OBS. Нажмите на остров, чтобы раскрыть управление. Правый клик открывает меню.
 
+![Плеер, прогноз погоды, таймер и запись OBS в Rust-версии Dynamic Island](./docs/overview.png)
+
 Это форк [mihailkotovski/DynamicIsland](https://github.com/mihailkotovski/DynamicIsland) для Windows x64. Целевые версии — Windows 10, начиная с 2004, и Windows 11. В ветке [`rewrite/rust`](https://github.com/fiksofficial/DynamicIsland/tree/rewrite/rust) окно, отрисовка и системные службы переписаны на Rust. Приложение собирается в один `DynamicIsland.exe` и работает без установки .NET.
 
 ## Установка
@@ -15,7 +17,11 @@
 
 ## Первый запуск
 
-Публичного релиза Rust-версии пока нет. Для сборки нужны Git, стабильный Rust с инструментами MSVC, C++ Build Tools и Windows SDK. [Подготовка среды и проверки](./docs/development.md)
+Готовый архив можно скачать из [последней успешной проверки Windows](https://github.com/fiksofficial/DynamicIsland/actions/workflows/check.yml?query=branch%3Arewrite%2Frust+is%3Asuccess). Откройте запуск и в разделе **Artifacts** выберите **DynamicIsland-windows-x64**. Для скачивания требуется вход в GitHub. В архиве версия с установкой лежит в `target\installer`, переносимая — в `target\release`. Публичного релиза Rust-версии пока нет.
+
+Перед обычным запуском закройте предыдущую версию острова через меню правой кнопки. Обе версии используют общее ограничение на один запущенный экземпляр. Для просмотра интерфейса без остановки уже работающего острова используйте `DynamicIsland.exe --demo`.
+
+Для сборки нужны Git, стабильный Rust с инструментами MSVC, C++ Build Tools и Windows SDK. [Подготовка среды и проверки](./docs/development.md)
 
 ```powershell
 git clone --branch rewrite/rust https://github.com/fiksofficial/DynamicIsland.git

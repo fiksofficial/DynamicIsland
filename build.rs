@@ -32,10 +32,6 @@ fn main() {
     resource(&mut out, 14, 1, &group);
     let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("island.res");
     fs::write(&path, out).expect("write Win32 resources");
-    // Use the OS universal CRT and embed the small compiler runtime so a portable
-    // copy works without installing the Visual C++ Redistributable.
-    println!("cargo:rustc-link-arg-bin=DynamicIsland=/NODEFAULTLIB:vcruntime.lib");
-    println!("cargo:rustc-link-arg-bin=DynamicIsland=/DEFAULTLIB:libvcruntime.lib");
     println!("cargo:rustc-link-arg-bin=DynamicIsland=/MANIFEST:NO");
     println!("cargo:rustc-link-arg-bin=DynamicIsland={}", path.display());
 }
