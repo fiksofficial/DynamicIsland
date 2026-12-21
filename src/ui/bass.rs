@@ -489,7 +489,7 @@ impl Pose {
                 x,
                 h * 0.5 - 0.5 + self.pull.lift,
                 &a.clock,
-                13.5 * (1. + self.pull.zoom),
+                16. * (1. + self.pull.zoom),
                 WHITE,
                 110.,
                 0.5,

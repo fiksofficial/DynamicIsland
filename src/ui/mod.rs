@@ -232,7 +232,9 @@ impl Motion {
                     if dragging { 900. } else { 300. },
                     if dragging { 60. } else { 30. },
                 )
-                | self.zoom.step(zoom, dt, 320., 20.)
+                | self
+                    .zoom
+                    .step(zoom, dt, 320., if input.pressed { 20. } else { 36. })
                 | self.lean.step(
                     lean,
                     dt,
@@ -293,6 +295,7 @@ struct BaseKey {
     height: f32,
     radius: f32,
     scale: f32,
+    pad: f32,
     up: f32,
     bubble: Option<Rect>,
     glass: f32,
@@ -306,6 +309,7 @@ pub struct Renderer {
     motion: Motion,
     assets: Assets,
     base: Option<(BaseKey, Pixmap)>,
+    compact_layer: Option<Pixmap>,
     departing: Option<Frame>,
     edge: edge::Edge,
     pointer: pointer::Pointer,
@@ -317,6 +321,7 @@ impl Renderer {
             motion: Motion::default(),
             assets: Assets::default(),
             base: None,
+            compact_layer: None,
             departing: None,
             edge: edge::Edge::default(),
             pointer: pointer::Pointer::default(),
@@ -499,7 +504,9 @@ impl Renderer {
         );
         self.motion.step(view, target, &input, a, lean, pull);
         let m = &mut self.motion;
-        let scale = scale * m.zoom.value;
+        let base_scale = scale;
+        let zoom = m.zoom.value;
+        let scale = base_scale * zoom;
         let mut lean = m.lean.value / m.zoom.value;
         if a.ringing() && !a.reduced_motion {
             lean += player::sway(
@@ -530,6 +537,15 @@ impl Renderer {
             canvas_h + up + pad * 1.45,
             scale,
         );
+        // The native window follows the rounded center and top. Keep the same
+        // origin for its contents so a resize cannot move the baseline by a pixel.
+        let center = ((cx - lean) * scale).round() as i32;
+        let top = (up * scale).round() as i32;
+        let (pad, up) = if view.compact() {
+            (center as f32 / scale + left, top as f32 / scale)
+        } else {
+            (pad, up)
+        };
         c.x = pad;
         c.y = up;
         let body = rect(0., 0., w, h);
@@ -580,6 +596,7 @@ impl Renderer {
             height: h,
             radius,
             scale,
+            pad,
             up,
             bubble,
             glass,
@@ -610,15 +627,6 @@ impl Renderer {
                 }
             }
             c.pill(body, radius, bubble, alpha, rim, rim_alpha, a.ringing());
-            if glass > 0. {
-                c.rounded(
-                    rect(2., 1.5, w - 4., h - 3.),
-                    radius - 1.,
-                    WHITE,
-                    0.055 * glass,
-                );
-                c.line(radius, 1.5, w - radius, 1.5, 0.8, WHITE, 0.23 * glass);
-            }
             if cacheable {
                 self.base = Some((base, c.pix.clone()));
             } else {
@@ -670,6 +678,7 @@ impl Renderer {
             let pointer = input
                 .pointer
                 .map(|(x, y)| ((x - offset_x) / fit, (y - offset_y) / fit));
+            let zoom_content = view.compact() && zoom != 1. && fit == 1.;
             let mut draw = |canvas: &mut Canvas<'_>, pointer| {
                 let mut ui = Ui {
                     a,
@@ -705,6 +714,16 @@ impl Renderer {
                 } else {
                     transition::arrive(&mut c, &page, enter, mask, blur);
                 }
+            } else if zoom_content {
+                // Rasterize once at the monitor's density. Zoom the whole line,
+                // not individually rounded glyphs at a new point size each frame.
+                let mut layer =
+                    Canvas::reuse(c.fonts, tw, th, base_scale, self.compact_layer.take());
+                layer.accent = c.accent;
+                draw(&mut layer, pointer);
+                let pixels = layer.pix;
+                c.zoom_layer(&pixels, zoom);
+                self.compact_layer = Some(pixels);
             } else {
                 c.alpha = enter;
                 draw(&mut c, pointer);
@@ -735,7 +754,15 @@ impl Renderer {
         }
         if view == View::Idle {
             c.alpha = enter;
-            m.active |= m.bass.pose.clock(&mut c, a, w, h, &mut m.digits.clock);
+            if zoom != 1. && h == 34. {
+                let mut layer = Canvas::reuse(c.fonts, w, h, base_scale, self.compact_layer.take());
+                m.active |= m.bass.pose.clock(&mut layer, a, w, h, &mut m.digits.clock);
+                let pixels = layer.pix;
+                c.zoom_layer(&pixels, zoom);
+                self.compact_layer = Some(pixels);
+            } else {
+                m.active |= m.bass.pose.clock(&mut c, a, w, h, &mut m.digits.clock);
+            }
             c.alpha = 1.;
         }
         m.media.draw(&mut c, a, w, h, &m.bass.pose, &mut hits);
@@ -743,8 +770,8 @@ impl Renderer {
         m.active |= m.bubble.draw(&mut c, a, &mut m.digits, &mut hits);
         Frame {
             pix: c.pix,
-            center: ((cx - lean) * scale).round() as i32,
-            top: (up * scale).round() as i32,
+            center,
+            top,
             edge_y: None,
             scale,
             left,

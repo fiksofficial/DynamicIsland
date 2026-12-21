@@ -251,9 +251,25 @@ pub struct Canvas<'a> {
 }
 impl<'a> Canvas<'a> {
     pub fn new(fonts: &'a mut Fonts, width: f32, height: f32, scale: f32) -> Self {
+        Self::reuse(fonts, width, height, scale, None)
+    }
+    pub(super) fn reuse(
+        fonts: &'a mut Fonts,
+        width: f32,
+        height: f32,
+        scale: f32,
+        previous: Option<Pixmap>,
+    ) -> Self {
         let size = |d: f32| (d * scale).ceil().clamp(1., 4096.) as u32;
+        let (w, h) = (size(width), size(height));
+        let pix = if let Some(mut pix) = previous.filter(|p| p.width() == w && p.height() == h) {
+            pix.data_mut().fill(0);
+            pix
+        } else {
+            Pixmap::new(w, h).expect("bounded surface")
+        };
         Self {
-            pix: Pixmap::new(size(width), size(height)).expect("bounded surface"),
+            pix,
             fonts,
             scale,
             x: 0.,
@@ -278,6 +294,21 @@ impl<'a> Canvas<'a> {
             self.x * self.scale,
             self.y * self.scale,
         )
+    }
+    pub(super) fn zoom_layer(&mut self, layer: &Pixmap, zoom: f32) {
+        self.pix.draw_pixmap(
+            0,
+            0,
+            layer.as_ref(),
+            &tiny_skia::PixmapPaint {
+                opacity: self.alpha,
+                quality: tiny_skia::FilterQuality::Bilinear,
+                ..Default::default()
+            },
+            self.transform()
+                .pre_scale(zoom / self.scale, zoom / self.scale),
+            None,
+        );
     }
     pub fn rounded(&mut self, b: Rect, r: f32, col: u32, a: f32) {
         if b.w <= 0. || b.h <= 0. || a <= 0. {

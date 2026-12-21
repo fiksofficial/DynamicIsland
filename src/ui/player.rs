@@ -573,7 +573,7 @@ impl Ui<'_, '_> {
             .m
             .digits
             .clock
-            .draw(self.c, a.now, 26., 48., &a.clock, 46., WHITE, 181., 0.);
+            .draw(self.c, a.now, 26., 48., &a.clock, 52., WHITE, 181., 0.);
         self.c.sub(28., 89., &a.date, 13., DIM, 173.);
         if a.focus {
             let moon = 41. + self.c.measure(&a.date, 13., Face::Regular).min(173.);

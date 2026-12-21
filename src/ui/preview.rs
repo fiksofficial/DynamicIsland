@@ -264,6 +264,103 @@ mod tests {
         }
     }
     #[test]
+    fn hovering_a_track_title_keeps_its_letter_spacing_and_settles_without_bounce() {
+        let mut a = sample(View::Media);
+        a.lines.clear();
+        a.timer = Default::default();
+        a.media.playing = false;
+        a.cfg.set(Flag::LyricParting, true);
+        for scale in [1., 1.25, 1.5, 2.] {
+            let mut r = Renderer::new().unwrap();
+            let rest = r.render(&a, scale, Input::default());
+            let mut previous = rest.scale;
+            let mut draw = |x| {
+                a.now += 1. / 60.;
+                r.render(
+                    &a,
+                    scale,
+                    Input {
+                        dt: Some(1. / 60.),
+                        pointer: Some((x, 17.)),
+                        ..Default::default()
+                    },
+                )
+            };
+            for _ in 0..45 {
+                let frame = draw(12.);
+                assert!(frame.scale >= previous && frame.scale <= scale * 1.07);
+                previous = frame.scale;
+            }
+            let before = draw(12.);
+            let mut after = draw(100.);
+            for _ in 0..18 {
+                after = draw(100.);
+            }
+            let text = |f: &Frame| {
+                let l = (f.center as f32 + (f.left + 38.) * f.scale).ceil() as usize;
+                let r = (f.center as f32 + (f.left + f.width - 42.) * f.scale).floor() as usize;
+                f.pix
+                    .data()
+                    .chunks_exact(f.pix.width() as usize * 4)
+                    .flat_map(|row| row[l * 4..r * 4].iter().copied())
+                    .collect::<Vec<_>>()
+            };
+            assert!(
+                text(&before) == text(&after),
+                "moving across a title must not scatter its letters"
+            );
+        }
+    }
+    #[test]
+    fn clocks_fill_their_rows_and_leave_clearance_for_bass_and_the_date() {
+        let mut r = Renderer::new().unwrap();
+        for scale in [1., 1.25, 2.] {
+            for (view, bass) in [
+                (View::Idle, false),
+                (View::Idle, true),
+                (View::IdleBig, false),
+            ] {
+                let mut a = sample(view);
+                a.clock = "08:58".into();
+                a.cfg.set(Flag::Bass, bass);
+                let f = r.render(
+                    &a,
+                    scale,
+                    Input {
+                        pointer: bass.then_some((80., 17.)),
+                        ..Default::default()
+                    },
+                );
+                let big = view == View::IdleBig;
+                let right = if big {
+                    205.
+                } else if bass {
+                    62.
+                } else {
+                    118.
+                };
+                let mut top = 100.;
+                let mut bottom = 0.;
+                for (i, p) in f.pix.data().as_chunks::<4>().0.iter().enumerate() {
+                    if p[0] < 140 || p[1] < 140 || p[2] < 140 {
+                        continue;
+                    }
+                    let w = f.pix.width() as usize;
+                    let (x, y) = f.local((i % w) as i32, (i / w) as i32);
+                    if x > 0. && x < right && y > 1. && y < if big { 80. } else { 33. } {
+                        top = f32::min(top, y);
+                        bottom = f32::max(bottom, y);
+                    }
+                }
+                assert!(
+                    bottom - top + 1. / f.scale >= if big { 35. } else { 10.5 },
+                    "{view:?} {scale}: {top}..{bottom}"
+                );
+                assert!(bottom < if big { 76. } else { 28. });
+            }
+        }
+    }
+    #[test]
     fn transparent_corners_and_pixels_beyond_the_window_do_not_wake_bass() {
         let mut a = sample(View::Idle);
         a.cfg.set(Flag::Bass, true);
@@ -448,7 +545,19 @@ mod tests {
                 .alpha()
         };
         assert_eq!(alpha(&original), 255);
-        assert!((140..210).contains(&alpha(&glass)));
+        assert_eq!(alpha(&glass), 153);
+        assert_eq!(
+            glass
+                .pix
+                .pixel(glass.center as u32 - 50, glass.top as u32 + 19)
+                .unwrap()
+                .red(),
+            0
+        );
+        a.cfg.mode = Mode::Game;
+        let solid = r.render(&a, 1.25, Input::default());
+        assert_eq!(alpha(&solid), 255);
+        assert!(!r.glass_visible());
     }
     #[test]
     fn glass_and_rim_reverse_from_the_visible_frame_without_leaving_a_backdrop() {

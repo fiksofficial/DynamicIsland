@@ -245,8 +245,14 @@ impl Compact {
         if area.w <= 2. * EDGE {
             return false;
         }
-        if a.reduced_motion || a.cfg.mode == Mode::Game || !a.cfg.on(Flag::LyricParting) {
+        if a.reduced_motion
+            || a.cfg.mode == Mode::Game
+            || !a.cfg.on(Flag::LyricParting)
+            || self.line.title
+        {
             input.pointer = None;
+        } else {
+            input.pointer = input.pointer.filter(|&(x, y)| area.contains(x, y));
         }
         let t = (a.now - self.changed) as f32;
         c.clip = Some(area);
