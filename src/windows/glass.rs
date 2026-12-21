@@ -102,6 +102,24 @@ pub(super) struct Glass {
     unavailable: bool,
 }
 impl Glass {
+    pub(super) fn order(&self, front: HWND) -> HWND {
+        if let Some(Backdrop(hwnd)) = &self.window {
+            unsafe {
+                let _ = SetWindowPos(
+                    *hwnd,
+                    Some(front),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+            *hwnd
+        } else {
+            front
+        }
+    }
     pub fn hide(&mut self) {
         self.last = None;
         self.window = None;
@@ -129,9 +147,9 @@ impl Glass {
             w: px(frame.width),
             h: px(frame.height),
             diameter: px(frame.radius * 2.),
-            bubble: px(frame.bubble),
-            gap: px(7.),
-            bubble_h: px(34.),
+            bubble: frame.bubble.map_or(0, |b| px(b.w)),
+            gap: frame.bubble.map_or(0, |b| px(b.x) - px(frame.width)),
+            bubble_h: frame.bubble.map_or(0, |b| px(b.h)),
         };
         if self.last == Some(shape) {
             return;
@@ -154,9 +172,10 @@ impl Glass {
             }
             let mut width = w;
             if bubble > 2 {
-                width = w + gap + bubble;
+                let right = w + gap + bubble;
+                width = w.max(right);
                 let side =
-                    CreateRoundRectRgn(w + gap, 0, width + 1, bubble_h + 1, bubble_h, bubble_h);
+                    CreateRoundRectRgn(w + gap, 0, right + 1, bubble_h + 1, bubble_h, bubble_h);
                 if !side.0.is_null() {
                     let _ = CombineRgn(Some(region), Some(region), Some(side), RGN_OR);
                     let _ = DeleteObject(side.into());
@@ -174,7 +193,7 @@ impl Glass {
                 x,
                 y,
                 width,
-                h,
+                h.max(bubble_h),
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )
             .is_err()

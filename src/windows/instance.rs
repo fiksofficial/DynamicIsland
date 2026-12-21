@@ -28,6 +28,18 @@ pub struct Instance {
     owned: bool,
 }
 impl Instance {
+    // Preview windows must not acquire the live instance's lock, even briefly.
+    pub(super) fn running() -> bool {
+        unsafe {
+            OpenMutexW(
+                SYNCHRONIZATION_SYNCHRONIZE,
+                false,
+                w!("DynamicIsland.SingleInstance"),
+            )
+        }
+        .map(Owned)
+        .is_ok()
+    }
     pub fn acquire(replacing: bool) -> io::Result<Option<Self>> {
         unsafe {
             let gate = Owned(

@@ -4,6 +4,7 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -20,16 +21,46 @@ pub enum Stage {
     Checking,
     Current,
     Available(Release),
-    Downloading(u64, u64),
+    Downloading(u64, Arc<ReleaseInfo>),
     Failed(String),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Release {
+pub struct ReleaseInfo {
     pub version: String,
     pub notes: Vec<String>,
-    pub url: String,
     pub size: u64,
+}
+impl ReleaseInfo {
+    pub(crate) fn percent(&self, done: u64) -> u64 {
+        done.min(self.size) * 100 / self.size
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub info: Arc<ReleaseInfo>,
+    pub url: String,
     digest: String,
+}
+impl Stage {
+    pub(crate) fn info(&self) -> Option<&Arc<ReleaseInfo>> {
+        match self {
+            Self::Available(file) => Some(&file.info),
+            Self::Downloading(_, info) => Some(info),
+            _ => None,
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn start_download(&mut self) -> Option<Release> {
+        let Self::Available(file) = self else {
+            return None;
+        };
+        let next = Self::Downloading(0, file.info.clone());
+        let Self::Available(file) = std::mem::replace(self, next) else {
+            unreachable!()
+        };
+        Some(file)
+    }
 }
 pub fn latest() -> String {
     format!("https://api.github.com/repos/{REPOSITORY}/releases/latest")
@@ -77,15 +108,26 @@ pub fn parse(v: &Value) -> Stage {
             .as_str()
             .unwrap_or_default()
             .lines()
-            .filter_map(|l| l.trim().strip_prefix("- "))
+            .filter_map(|line| line.trim().strip_prefix(['-', '*', '•'])?.strip_prefix(' '))
+            .filter_map(|line| {
+                let text = line.replace("**", "").replace('`', "");
+                let text = text.trim();
+                (!text.is_empty()
+                    && !text
+                        .as_bytes()
+                        .windows(4)
+                        .any(|w| w.eq_ignore_ascii_case(b"http")))
+                .then(|| text.to_owned())
+            })
             .take(6)
-            .map(String::from)
             .collect();
         return Stage::Available(Release {
-            version: tag.into(),
-            notes,
+            info: Arc::new(ReleaseInfo {
+                version: tag.trim_start_matches('v').into(),
+                notes,
+                size,
+            }),
             url: expected,
-            size,
             digest: digest.into(),
         });
     }
@@ -94,7 +136,7 @@ pub fn parse(v: &Value) -> Stage {
 
 impl Release {
     pub fn verify(&self, bytes: &[u8]) -> bool {
-        bytes.len() as u64 == self.size
+        bytes.len() as u64 == self.info.size
             && bytes.starts_with(b"MZ")
             && format!("{:x}", Sha256::digest(bytes)).eq_ignore_ascii_case(&self.digest)
     }
@@ -158,9 +200,26 @@ mod tests {
         let Stage::Available(r) = parse(&v) else {
             panic!()
         };
-        assert_eq!(r.notes, vec!["A", "B"]);
+        assert_eq!(r.info.notes, vec!["A", "B"]);
         assert!(r.verify(bytes));
         assert!(!r.verify(b"MZ-fake"));
+        v["body"] = json!(
+            "## Changes\n - **Кот** `Бас`\n* Текст\n•  Таймер\n- `[ссылка](HTTPS://example.org)`\n- ** **\n- Часы\n- Фон\n- Полка\n- Седьмой"
+        );
+        let mut stage = parse(&v);
+        let file = stage.start_download().unwrap();
+        let info = stage.info().unwrap();
+        assert_eq!(info.version, "100.0.1");
+        assert_eq!(
+            info.notes,
+            ["Кот Бас", "Текст", "Таймер", "Часы", "Фон", "Полка"]
+        );
+        assert_eq!(
+            (info.percent(0), info.percent(3), info.percent(7)),
+            (0, 42, 100)
+        );
+        assert!(file.verify(bytes));
+        assert!(stage.start_download().is_none());
         v["assets"][0]["browser_download_url"] = json!("https://example.org/not-ours");
         assert!(matches!(parse(&v), Stage::Failed(_)));
         v["tag_name"] = json!("v0.0.1");

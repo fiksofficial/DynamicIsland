@@ -1,8 +1,8 @@
 //! The audio thread is the only owner of WASAPI sessions and the endpoint loopback stream.
 use super::system;
 use crate::{
-    app::{Audio, Channel, Gadget, Headset},
-    spectrum::Spectrum,
+    app::{Audio, Channel, Gadget, Headset, SYSTEM_SOUNDS},
+    spectrum::{Bands, Signal, Spectrum},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -33,12 +33,43 @@ use windows::{
 };
 use windows_collections::IIterable;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listen {
+    Off,
+    Peak,
+    Spectrum,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Volume {
+    level: f32,
+    unmute: bool,
+}
+impl Volume {
+    pub fn wheel(current: f32, ticks: i32, player: bool) -> Self {
+        Self {
+            level: (current + 0.02 * ticks as f32).clamp(0., 1.),
+            unmute: player && ticks > 0,
+        }
+    }
+    pub fn slider(level: f32) -> Self {
+        Self {
+            level,
+            unmute: true,
+        }
+    }
+    pub fn preview(self, channel: &mut Channel) {
+        channel.level = self.level;
+        if self.unmute {
+            channel.muted = false;
+        }
+    }
+}
 #[derive(Debug)]
 pub enum Command {
-    Level(u32, f32),
-    AppLevel(u32, f32),
+    Level(u32, Volume),
+    AppLevel(u32, Volume),
     Mute(u32),
-    Spectrum(bool),
+    Listen(Listen),
     Source(String),
     Refresh,
 }
@@ -49,10 +80,8 @@ pub struct Device {
     pub container: GUID,
     pub form_factor: Option<u32>,
     pub model_name: String,
+    pub kind: String,
 }
-
-// The UI reserves channel 0 for the master endpoint. WASAPI uses PID 0 for system sounds.
-const SYSTEM_SOUNDS: u32 = u32::MAX;
 
 #[implement(IAudioEndpointVolumeCallback)]
 struct VolumeChanged {
@@ -119,6 +148,18 @@ impl Endpoint {
                     fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
                     pid: 14,
                 };
+                let description = PROPERTYKEY {
+                    fmtid: friendly.fmtid,
+                    pid: 2,
+                };
+                if let Ok(value) = store.GetValue(&description) {
+                    let mut s = [0; 512];
+                    if PropVariantToString(&value, &mut s).is_ok() {
+                        info.kind = String::from_utf16_lossy(&s)
+                            .trim_end_matches('\0')
+                            .to_owned();
+                    }
+                }
                 let form = PROPERTYKEY {
                     fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e),
                     pid: 0,
@@ -200,9 +241,6 @@ impl Endpoint {
                 else {
                     continue;
                 };
-                if id == std::process::id() {
-                    continue;
-                }
                 let id = if id == 0 { SYSTEM_SOUNDS } else { id };
                 if let Ok(volume) = control.cast::<ISimpleAudioVolume>() {
                     if status == AudioSessionStateActive {
@@ -217,10 +255,9 @@ impl Endpoint {
     fn change(&self, cmd: Command) -> Result<()> {
         unsafe {
             match cmd {
-                Command::Level(0, level) => {
-                    self.volume
-                        .SetMasterVolumeLevelScalar(level.clamp(0., 1.), null())?;
-                    if level > 0. && self.volume.GetMute()?.as_bool() {
+                Command::Level(0, v) => {
+                    self.volume.SetMasterVolumeLevelScalar(v.level, null())?;
+                    if v.unmute && self.volume.GetMute()?.as_bool() {
                         self.volume.SetMute(false, null())?;
                     }
                 }
@@ -229,8 +266,8 @@ impl Endpoint {
                     .SetMute(!self.volume.GetMute()?.as_bool(), null())?,
                 Command::Level(id, v) => {
                     for session in self.channels.get(&id).into_iter().flatten() {
-                        session.SetMasterVolume(v.clamp(0., 1.), null())?;
-                        if v > 0. && session.GetMute()?.as_bool() {
+                        session.SetMasterVolume(v.level, null())?;
+                        if v.unmute && session.GetMute()?.as_bool() {
                             session.SetMute(false, null())?;
                         }
                     }
@@ -289,7 +326,7 @@ impl Endpoint {
             let Some(channel) = self.read_channel(id, name) else {
                 continue;
             };
-            if id != SYSTEM_SOUNDS && system::owns(source, id, name) {
+            if id != SYSTEM_SOUNDS && id != std::process::id() && system::owns(source, id, name) {
                 self.player_channels.insert(id);
                 if app_id.is_none_or(|old| !self.active.contains(&old) && self.active.contains(&id))
                 {
@@ -302,7 +339,7 @@ impl Endpoint {
         Ok(Audio {
             master,
             apps,
-            device: self.info.name.clone(),
+            device_id: self.info.id.clone(),
             app_id,
         })
     }
@@ -312,6 +349,8 @@ struct Capture {
     client: IAudioClient,
     capture: IAudioCaptureClient,
     analyzer: Spectrum,
+    last_packet: Instant,
+    bands: Bands,
     bytes: usize,
     channels: usize,
     stride: usize,
@@ -365,6 +404,8 @@ impl Capture {
                 client,
                 capture,
                 analyzer: Spectrum::new(fmt.nSamplesPerSec),
+                last_packet: Instant::now(),
+                bands: [0.; crate::spectrum::BANDS],
                 channels,
                 stride,
                 bytes,
@@ -372,7 +413,7 @@ impl Capture {
             })
         }
     }
-    fn poll(&mut self) -> Result<[f32; 8]> {
+    fn poll(&mut self) -> Result<Bands> {
         let mut got = false;
         unsafe {
             // Each WASAPI packet is borrowed until ReleaseBuffer. Never expose it outside this scope.
@@ -401,28 +442,34 @@ impl Capture {
                         }
                         self.analyzer.feed(sum / self.channels as f32);
                     }
-                    got = true;
                 } else {
                     for _ in 0..frames {
                         self.analyzer.feed(0.);
                     }
                 }
                 self.capture.ReleaseBuffer(frames)?;
+                got = true;
             }
         }
-        if !got {
-            for _ in 0..1024 {
-                self.analyzer.feed(0.);
-            }
+        if got {
+            self.last_packet = Instant::now();
+            self.bands = self.analyzer.analyze();
+        } else if self.last_packet.elapsed() > Duration::from_millis(80) {
+            self.bands.fill(0.);
         }
-        Ok(self.analyzer.levels())
+        Ok(self.bands)
     }
+}
+// Keep endpoint changes and asynchronously returned device metadata in one FIFO.
+pub enum Event {
+    State(Audio, u64),
+    Device(DeviceReading),
 }
 pub fn worker(
     rx: Receiver<Command>,
-    tx: Sender<Audio>,
-    eq: SyncSender<[f32; 8]>,
-    devices: Sender<Device>,
+    tx: Sender<Event>,
+    eq: SyncSender<Signal>,
+    devices: Sender<(u64, Device)>,
 ) {
     let Ok(_apt) = super::Apartment::mta() else {
         return;
@@ -431,7 +478,8 @@ pub fn worker(
     let mut stream: Option<Capture> = None;
     let mut source = String::new();
     let mut state = Audio::default();
-    let mut watch = false;
+    let mut generation = 0;
+    let mut watch = Listen::Off;
     let mut next = Instant::now();
     let mut retry = next;
     let mut refresh = true;
@@ -445,9 +493,6 @@ pub fn worker(
                     stream = None;
                     retry = Instant::now();
                     endpoint = Endpoint::open(d, id).ok();
-                    if let Some(e) = &endpoint {
-                        let _ = devices.send(e.info.clone());
-                    }
                 }
             } else {
                 endpoint = None;
@@ -455,12 +500,13 @@ pub fn worker(
             if endpoint.is_none() && state != Audio::default() {
                 stream = None;
                 state = Audio::default();
-                let _ = tx.send(state.clone());
-                let _ = devices.send(Device::default());
-                let _ = eq.try_send([0.; 8]);
+                generation += 1;
+                let _ = tx.send(Event::State(state.clone(), generation));
+                let _ = devices.send((generation, Device::default()));
+                let _ = eq.try_send(Signal::default());
             }
             refresh = true;
-            next = Instant::now() + Duration::from_secs(2);
+            next = Instant::now() + Duration::from_secs(1);
         }
         if let Some(ep) = &mut endpoint {
             if refresh {
@@ -470,9 +516,17 @@ pub fn worker(
                     continue;
                 };
                 if audio != state {
+                    let switched = audio.device_id != state.device_id;
+                    if switched {
+                        generation += 1;
+                    }
                     state = audio;
-                    if tx.send(state.clone()).is_err() {
+                    if tx.send(Event::State(state.clone(), generation)).is_err() {
                         return;
+                    }
+                    // Publish the endpoint before starting the asynchronous battery read.
+                    if switched {
+                        let _ = devices.send((generation, ep.info.clone()));
                     }
                 }
                 refresh = false;
@@ -484,13 +538,13 @@ pub fn worker(
                 };
                 if master != state.master {
                     state.master = master;
-                    if tx.send(state.clone()).is_err() {
+                    if tx.send(Event::State(state.clone(), generation)).is_err() {
                         return;
                     }
                 }
             }
-            if watch {
-                if stream.is_none() && Instant::now() >= retry {
+            if watch != Listen::Off {
+                if watch == Listen::Spectrum && stream.is_none() && Instant::now() >= retry {
                     stream = Capture::open(&ep.device).ok();
                     retry = Instant::now() + Duration::from_secs(5);
                 }
@@ -498,22 +552,30 @@ pub fn worker(
                 if values.is_none() {
                     stream = None;
                 }
-                let level = values.unwrap_or_else(|| {
+                let level = values.map(Signal::Bands).unwrap_or_else(|| {
                     let peak = ep
                         .meter
                         .as_ref()
                         .and_then(|m| unsafe { m.GetPeakValue() }.ok())
-                        .unwrap_or(0.);
-                    [peak; 8]
+                        .unwrap_or(0.4);
+                    Signal::Peak(peak)
                 });
                 let _ = eq.try_send(level);
-            } else {
-                stream = None;
             }
         }
-        let timeout = Duration::from_millis(if watch { 28 } else { 90 });
+        let timeout = Duration::from_millis(match watch {
+            Listen::Off => 90,
+            Listen::Peak => 64,
+            Listen::Spectrum => 20,
+        });
         match rx.recv_timeout(timeout) {
-            Ok(Command::Spectrum(on)) => watch = on,
+            Ok(Command::Listen(mode)) => {
+                watch = mode;
+                if watch != Listen::Spectrum {
+                    stream = None;
+                }
+                retry = Instant::now();
+            }
             Ok(Command::Source(s)) => {
                 source = s;
                 refresh = true;
@@ -538,7 +600,7 @@ pub fn worker(
                         refresh = true;
                     }
                 }
-                if tx.send(state.clone()).is_err() {
+                if tx.send(Event::State(state.clone(), generation)).is_err() {
                     return;
                 }
             }
@@ -557,7 +619,7 @@ pub fn worker(
                 {
                     if next != *c {
                         *c = next;
-                        if tx.send(state.clone()).is_err() {
+                        if tx.send(Event::State(state.clone(), generation)).is_err() {
                             return;
                         }
                     }
@@ -638,18 +700,42 @@ fn charge(d: &Device) -> Option<Headset> {
     }
     None
 }
-pub fn headset_worker(rx: Receiver<Device>, tx: Sender<Option<Headset>>) {
+pub struct DeviceReading {
+    pub generation: u64,
+    pub device: Arc<Device>,
+    pub battery: Option<Headset>,
+}
+impl Device {
+    pub(super) fn is_headphones(&self) -> bool {
+        headset_model(self, &self.name) != Gadget::Speaker
+    }
+}
+pub fn headset_worker(rx: Receiver<(u64, Device)>, tx: Sender<Event>) {
     let Ok(_apt) = super::Apartment::mta() else {
         return;
     };
-    let mut current = Device::default();
+    let mut current = Arc::new(Device::default());
+    let mut generation = 0;
     loop {
-        match rx.recv_timeout(Duration::from_secs(60)) {
-            Ok(d) => current = d,
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(d) => {
+                let (id, device) = rx.try_iter().last().unwrap_or(d);
+                generation = id;
+                current = Arc::new(device);
+            }
+            Err(RecvTimeoutError::Timeout) if current.container == GUID::zeroed() => continue,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        if tx.send(charge(&current)).is_err() {
+        if current.id.is_empty() {
+            continue;
+        }
+        let reading = DeviceReading {
+            generation,
+            device: current.clone(),
+            battery: charge(&current),
+        };
+        if tx.send(Event::Device(reading)).is_err() {
             break;
         }
     }
@@ -668,6 +754,23 @@ pub fn probe() -> Result<(bool, usize, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lowering_a_muted_player_or_changing_master_volume_keeps_it_silent() {
+        let mut ch = Channel {
+            level: 0.5,
+            muted: true,
+            ..Default::default()
+        };
+        Volume::wheel(ch.level, -1, true).preview(&mut ch);
+        assert!(ch.muted && ch.level == 0.48);
+        Volume::wheel(ch.level, 1, false).preview(&mut ch);
+        assert!(ch.muted && ch.level == 0.5);
+        Volume::wheel(ch.level, 1, true).preview(&mut ch);
+        assert!(!ch.muted && ch.level == 0.52);
+        ch.muted = true;
+        Volume::slider(0.).preview(&mut ch);
+        assert!(!ch.muted && ch.level == 0.);
+    }
     #[test]
     fn bluetooth_classification_prioritizes_windows_form_factor() {
         let headphones = Device {

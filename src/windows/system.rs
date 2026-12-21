@@ -1,5 +1,5 @@
 use crate::{
-    activity::{self, Activity, Downloads},
+    activity::{self, Activity},
     config::Monitor,
 };
 use std::{
@@ -8,7 +8,6 @@ use std::{
     mem::size_of,
     path::{Path, PathBuf},
     ptr::null_mut,
-    time::SystemTime,
 };
 use windows::{
     Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation},
@@ -131,6 +130,7 @@ pub fn monitors() -> Vec<Monitor> {
                 let _ = GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
             }
             let r = d.monitorInfo.rcMonitor;
+            let area = d.monitorInfo.rcWork;
             let id = utf16(&d.szDevice);
             let (width, height) = (r.right - r.left, r.bottom - r.top);
             let number = id.trim_start_matches(r"\\.\DISPLAY");
@@ -144,6 +144,12 @@ pub fn monitors() -> Vec<Monitor> {
                 width,
                 height,
                 dpi: dx.max(48),
+                work_area: (
+                    area.left,
+                    area.top,
+                    area.right - area.left,
+                    area.bottom - area.top,
+                ),
             };
             unsafe { &mut *(data.0 as *mut Vec<Monitor>) }.push(display);
         }
@@ -161,10 +167,13 @@ pub fn monitors() -> Vec<Monitor> {
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     if out.is_empty() {
+        let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
         out.push(Monitor {
             primary: true,
-            width: unsafe { GetSystemMetrics(SM_CXSCREEN) },
-            height: unsafe { GetSystemMetrics(SM_CYSCREEN) },
+            width,
+            height,
+            work_area: (0, 0, width, height),
             dpi: 96,
             ..Default::default()
         });
@@ -215,6 +224,30 @@ pub fn foreground(own: HWND) -> (String, bool) {
             && covers_monitor(GetWindowLongW(hwnd, GWL_STYLE) as u32, r, b);
         (utf16(&m.szDevice), full)
     }
+}
+
+// The live WPF and Rust hosts share a title, including with our own preview.
+pub(super) fn live_island() -> Option<RECT> {
+    let mut after = None;
+    unsafe {
+        while let Ok(hwnd) = FindWindowExW(None, after, PCWSTR::null(), w!("Dynamic Island")) {
+            after = Some(hwnd);
+            if process_id(hwnd) == std::process::id() || !IsWindowVisible(hwnd).as_bool() {
+                continue;
+            }
+            let mut class = [0; 128];
+            GetClassNameW(hwnd, &mut class);
+            let name = utf16(&class);
+            let mut r = RECT::default();
+            if (name == "DynamicIsland.Rust.Overlay"
+                || name.starts_with("HwndWrapper[DynamicIsland;"))
+                && GetWindowRect(hwnd, &mut r).is_ok()
+            {
+                return Some(r);
+            }
+        }
+    }
+    None
 }
 
 pub fn processes() -> HashMap<u32, String> {
@@ -272,6 +305,28 @@ fn process_id(hwnd: HWND) -> u32 {
     id
 }
 
+// A session can outlive its process. Do not display a new owner's icon after PID reuse.
+pub(super) fn channel_path(pid: u32, name: &str) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut path = [0u16; 1024];
+    let mut n = path.len() as u32;
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let result = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(path.as_mut_ptr()),
+            &mut n,
+        );
+        let _ = CloseHandle(handle);
+        result.ok()?;
+    }
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&path[..n as usize]));
+    path.file_stem()?
+        .to_str()?
+        .eq_ignore_ascii_case(name)
+        .then_some(path)
+}
 fn without_exe(name: &str) -> &str {
     if let Some((stem, ext)) = name.rsplit_once('.')
         && ext.eq_ignore_ascii_case("exe")
@@ -489,11 +544,11 @@ pub fn activate(source: &str, track: &str) {
             let _ = SetForegroundWindow(hwnd);
         }
     } else if let Some(path) = app_path(source) {
-        open(&path);
+        open(path);
     }
 }
-pub fn open(s: &str) {
-    let arg = HSTRING::from(s);
+pub fn open(s: impl AsRef<std::ffi::OsStr>) -> bool {
+    let arg = HSTRING::from(s.as_ref());
     unsafe {
         ShellExecuteW(
             None,
@@ -502,18 +557,30 @@ pub fn open(s: &str) {
             PCWSTR::null(),
             PCWSTR::null(),
             SW_SHOWNORMAL,
-        );
+        )
+        .0 as isize
+            > 32
     }
 }
 pub fn open_folder(path: &Path) {
     if let Some(parent) = path.parent()
         && parent.is_dir()
     {
-        open(&parent.to_string_lossy());
+        let id = unsafe { ILCreateFromPathW(&HSTRING::from(path.as_os_str())) };
+        if !id.is_null() {
+            let selected = unsafe { SHOpenFolderAndSelectItems(id, None, 0) };
+            unsafe {
+                ILFree(Some(id));
+            }
+            if selected.is_ok() {
+                return;
+            }
+        }
+        open(parent);
     }
 }
 
-fn downloads_path() -> Option<PathBuf> {
+pub(super) fn downloads_path() -> Option<PathBuf> {
     unsafe {
         let p = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DONT_VERIFY, None).ok()?;
         let s = p.to_string().ok();
@@ -521,7 +588,7 @@ fn downloads_path() -> Option<PathBuf> {
         s.map(PathBuf::from)
     }
 }
-pub fn activities(downloads: &mut Downloads) -> Vec<Activity> {
+pub(super) fn operations() -> Vec<Activity> {
     let mut result = Vec::new();
     let mut names = None;
     for hwnd in windows() {
@@ -543,16 +610,21 @@ pub fn activities(downloads: &mut Downloads) -> Vec<Activity> {
             result.push(task);
         }
     }
-    if let Some(folder) = downloads_path() {
-        result.extend(downloads.read(&folder, SystemTime::now()));
-    }
     result
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Link {
+    #[default]
+    Disconnected,
+    Wifi,
+    Wired,
+    Mobile,
+}
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Network {
     pub name: String,
-    pub wifi: bool,
+    pub link: Link,
     pub online: bool,
     pub vpn: Vec<String>,
 }
@@ -560,7 +632,13 @@ pub fn network() -> Network {
     let mut state = Network::default();
     if let Ok(profile) = NetworkInformation::GetInternetConnectionProfile() {
         state.name = profile.ProfileName().unwrap_or_default().to_string_lossy();
-        state.wifi = profile.IsWlanConnectionProfile().unwrap_or(false);
+        state.link = if profile.IsWlanConnectionProfile().unwrap_or(false) {
+            Link::Wifi
+        } else if profile.IsWwanConnectionProfile().unwrap_or(false) {
+            Link::Mobile
+        } else {
+            Link::Wired
+        };
         state.online = profile.GetNetworkConnectivityLevel().ok()
             == Some(NetworkConnectivityLevel::InternetAccess);
     }

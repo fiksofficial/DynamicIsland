@@ -3,9 +3,32 @@ use crate::{
     app::{Action::*, Choice, Slider, time, timer_time},
     lyrics::PROVIDERS,
     update::{Stage, VERSION},
-    weather::{Hour, Sky},
+    weather::{Issue, temperature},
 };
 
+pub(super) const PRESETS: [i32; 5] = [5, 10, 15, 25, 45];
+const TEXT_INSET: f32 = 37.;
+const CITY_SIZE: f32 = 13.5;
+
+#[cfg(windows)]
+impl Renderer {
+    pub(crate) fn point_city(
+        &mut self,
+        query: &mut crate::weather::Query,
+        field: Rect,
+        x: f32,
+        scale: f32,
+        extend: bool,
+    ) {
+        // Hit rectangles have already been fitted and translated by the page transition.
+        let fit = field.h / 36.;
+        let local = (x - field.x) / fit - TEXT_INSET + self.motion.city_scroll;
+        query.point(local, extend, |letter| {
+            self.fonts
+                .measure(letter, CITY_SIZE, Face::Regular, scale * fit)
+        });
+    }
+}
 const COLORS: [u32; 10] = [
     0, WHITE, RED, ORANGE, 0xffd60a, GREEN, BLUE, 0x0a84ff, 0xbf5af2, 0xff375f,
 ];
@@ -22,7 +45,97 @@ const COLOR_NAMES: [&str; 10] = [
     "Розовый",
 ];
 
+#[derive(Default)]
+pub(super) struct Scrubber {
+    share: Spring,
+    press: Spring,
+    held_until: f64,
+}
+#[derive(Default)]
+pub(super) struct Look {
+    backdrop: Spring,
+    change: Spring,
+    scroll: Spring,
+}
+#[derive(Default)]
+pub(super) struct DisplayName {
+    current: String,
+    previous: String,
+    since: f64,
+    old_y: f32,
+    old_alpha: f32,
+}
+impl DisplayName {
+    fn positions(&self, now: f64) -> [(f32, f32); 2] {
+        let age = (now - self.since) as f32;
+        let remaining = |time: f32| (1. - age / time).clamp(0., 1.).powi(3);
+        [
+            (
+                -19. + (self.old_y + 19.) * remaining(0.17),
+                self.old_alpha * remaining(0.145),
+            ),
+            (20. * remaining(0.27), 1. - remaining(0.23)),
+        ]
+    }
+    fn draw(
+        &mut self,
+        c: &mut Canvas<'_>,
+        label: &str,
+        now: f64,
+        snap: bool,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        if snap || self.current.is_empty() {
+            label.clone_into(&mut self.current);
+            self.previous.clear();
+            self.since = f64::NEG_INFINITY;
+        } else if self.current != label {
+            let [old, new] = self.positions(now);
+            if new.1 >= old.1 {
+                std::mem::swap(&mut self.current, &mut self.previous);
+                (self.old_y, self.old_alpha) = new;
+            } else {
+                (self.old_y, self.old_alpha) = old;
+            }
+            self.since = now;
+            label.clone_into(&mut self.current);
+        }
+        let alpha = c.alpha;
+        c.clip = Some(rect(135., y - 12., x - 135., 24.));
+        for ((dy, opacity), text) in self
+            .positions(now)
+            .into_iter()
+            .zip([&self.previous, &self.current])
+        {
+            if opacity > 0. {
+                c.alpha = alpha * opacity;
+                c.right(x, y + dy, text, 13., SECOND, x - 135.);
+            }
+        }
+        c.clip = None;
+        c.alpha = alpha;
+        now - self.since < 0.27
+    }
+}
+
 impl Ui<'_, '_> {
+    fn menu_glyph(&mut self, x: f32, y: f32, code: char, color: u32) {
+        let hot = self.hot(rect(9., y - 20., self.w - 18., 40.));
+        let mut age = self.m.age;
+        if hot {
+            if self.m.icon.is_none_or(|(id, _)| id != code) {
+                self.m.icon = Some((code, self.a.now));
+            }
+            self.m.icon_hot = true;
+            age = (self.a.now - self.m.icon.unwrap().1) as f32;
+        }
+        if self.a.reduced_motion {
+            age = -1.;
+        }
+        self.m.active |= (0.0..menu_art::DURATION).contains(&age);
+        self.c.menu_icon(x, y, code, 18., color, age);
+    }
     pub(super) fn panel(&mut self, view: View) {
         match view {
             View::Menu => self.menu(),
@@ -67,54 +180,67 @@ impl Ui<'_, '_> {
         let m = &mut self.m;
         let dt = self.input.dt.unwrap_or_default();
         let alpha = if hover.is_some() { 1. } else { 0. };
+        let pressed = self.input.pressed && hover.is_some();
         if let Some(y) = hover {
-            if m.hover.value < 0.01 || self.input.dt.is_none() {
+            if m.hover.value < 0.05 || self.input.dt.is_none() {
                 m.hover_y = Spring::at(y);
+                m.hover_bottom = Spring::at(y + step);
+                m.squish = Spring::at(0.6);
             }
-            m.active |= m.hover_y.step(y, dt, 480., 37.);
+            let down = y > m.hover_y.value;
+            let (lead, trail) = ((560., 36.), (230., 26.));
+            let (top, bottom) = if down { (trail, lead) } else { (lead, trail) };
+            m.active |= m.hover_y.step(y, dt, top.0, top.1)
+                | m.hover_bottom.step(y + step, dt, bottom.0, bottom.1);
         }
+        let (k, d) = if pressed { (700., 44.) } else { (380., 16.) };
+        let target = pressed as u8 as f32;
         if self.input.dt.is_none() {
             m.hover = Spring::at(alpha);
+            m.squish = Spring::at(target);
+        } else {
+            m.active |= m.squish.step(target, dt, k, d);
+            m.active |= if hover.is_some() {
+                m.hover.step(alpha, dt, 420., 41.)
+            } else {
+                m.hover.step(alpha, dt, 90., 19.)
+            };
         }
-        m.active |= m.hover.step(alpha, dt, 450., 37.);
+        let s = m.squish.value;
         self.c.rounded(
-            rect(9., m.hover_y.value + 0.5, self.w - 18., step - 1.),
+            rect(
+                9. + 5. * s,
+                m.hover_y.value + 2. * s,
+                self.w - 18. - 10. * s,
+                m.hover_bottom.value - m.hover_y.value - 4. * s,
+            ),
             12.,
             WHITE,
-            m.hover.value * if self.input.pressed { 0.19 } else { 0.115 },
+            m.hover.value * (0.12 + 0.09 * s.clamp(0., 1.)),
         );
     }
     fn row(&mut self, y: f32, icon: char, label: &str, detail: &str, action: Action) {
         let hot = self.hit(rect(9., y - 20., self.w - 18., 40.), action);
         let danger = action == Exit;
+        let recording = action == Open(View::RecordSet) && self.a.obs.recording;
+        let record_color = if self.a.obs.paused { ORANGE } else { RED };
         let ic = if danger {
             RED
+        } else if recording {
+            record_color
         } else if hot {
             WHITE
         } else {
             SECOND
         };
-        let size = if hot && !self.a.reduced_motion {
-            17.
-        } else {
-            15.
-        };
-        let d = if self.a.reduced_motion {
-            0.
-        } else {
-            ((0.24 + y * 0.00032 - self.m.age) * 4.)
-                .clamp(0., 1.)
-                .powi(2)
-                * 12.
-        };
-        self.c.icon(30. + d, y, icon, size, ic);
+        self.menu_glyph(30., y, icon, ic);
         let max = if detail.is_empty() {
             self.w - 80.
         } else {
             self.w - 148.
         };
         self.c.text(
-            51. + d,
+            51.,
             y - 0.5,
             label,
             14.,
@@ -122,20 +248,33 @@ impl Ui<'_, '_> {
             max,
         );
         if !danger {
-            self.c.right(
-                self.w - 44.,
-                y - 0.5,
-                detail,
-                13.,
-                if label == "Таймер" {
+            let numeric = match action {
+                Open(View::TimerBig) => Some((&mut self.m.digits.timer, ORANGE)),
+                Open(View::RecordSet) => Some((&mut self.m.digits.record, record_color)),
+                Open(View::Shelf) => Some((&mut self.m.digits.shelf, SECOND)),
+                Open(View::Weather) => Some((&mut self.m.digits.weather, SECOND)),
+                _ => None,
+            };
+            if let Some((digits, color)) = numeric {
+                self.m.active |= digits.draw(
+                    self.c,
+                    self.a.now,
+                    self.w - 44.,
+                    y - 0.5,
+                    detail,
+                    13.,
+                    color,
+                    98.,
+                    1.,
+                );
+            } else {
+                let color = if action == Open(View::Update) && self.a.update.info().is_some() {
                     ORANGE
-                } else if label == "Запись OBS" {
-                    RED
                 } else {
                     SECOND
-                },
-                98.,
-            );
+                };
+                self.c.right(self.w - 44., y - 0.5, detail, 13., color, 98.);
+            }
             self.c.icon(self.w - 26., y, '\u{e76c}', 11., DIM);
         }
     }
@@ -143,13 +282,35 @@ impl Ui<'_, '_> {
         let a = self.a;
         let on = flag.map_or(a.autostart, |f| a.cfg.on(f));
         let key = flag.map_or("Autostart", Flag::name);
+        let hint = flag == Some(Flag::AutoHide);
+        let h = if hint { 50. } else { 40. };
         let hot = self.hit(
-            rect(9., y - 20., self.w - 18., 40.),
+            rect(9., y - h * 0.5, self.w - 18., h),
             flag.map_or(Autostart, Toggle),
         );
-        self.c
-            .icon(30., y, icon, 15., if hot { WHITE } else { SECOND });
-        self.c.text(51., y - 0.5, label, 13.6, WHITE, self.w - 125.);
+        if hint && hot {
+            self.c
+                .rounded(rect(10., y - 25., self.w - 20., 50.), 12., CHIP, 1.);
+        }
+        self.menu_glyph(30., y, icon, if hot { WHITE } else { SECOND });
+        self.c.text(
+            51.,
+            y - if hint { 8. } else { 0.5 },
+            label,
+            13.6,
+            WHITE,
+            self.w - 125.,
+        );
+        if hint {
+            self.c.sub(
+                51.,
+                y + 9.,
+                "Для меню потяните полоску вниз",
+                11.5,
+                DIM,
+                self.w - 125.,
+            );
+        }
         let f = if on { 1. } else { 0. };
         let pos = self.m.switches.entry(key).or_insert_with(|| Spring::at(f));
         if let Some(dt) = self.input.dt {
@@ -173,11 +334,11 @@ impl Ui<'_, '_> {
         selected: u32,
         choice: Choice,
     ) {
-        self.c.icon(30., y, icon, 15., SECOND);
-        let sizes: Vec<_> = options
-            .iter()
-            .map(|s| self.c.measure(s, 11.5, Face::Bold) + 15.)
-            .collect();
+        self.menu_glyph(30., y, icon, SECOND);
+        let mut sizes = [0.; 3];
+        for (size, option) in sizes.iter_mut().zip(options) {
+            *size = self.c.measure(option, 11.5, Face::Bold) + 15.;
+        }
         let w = sizes.iter().sum::<f32>() + 4.;
         let mut x = self.w - w - 18.;
         self.c.text(51., y - 0.5, name, 13.3, WHITE, x - 55.);
@@ -225,7 +386,7 @@ impl Ui<'_, '_> {
             .forecast
             .as_ref()
             .filter(|_| a.cfg.on(Flag::Weather))
-            .map_or(String::new(), |f| format!("{}°", f.now.degrees));
+            .map_or_else(String::new, |f| temperature(f.now.degrees));
         let entries = [
             (
                 '\u{e916}',
@@ -244,9 +405,17 @@ impl Ui<'_, '_> {
                 Open(View::RecordSet),
             ),
             ('\u{e8b7}', "Полка", count.as_str(), Open(View::Shelf)),
-            ('\u{e91b}', "Погода", weather.as_str(), Open(View::Weather)),
-            ('\u{e8ea}', "Микшер звука", "", Open(View::Mixer)),
+            (
+                a.forecast
+                    .as_ref()
+                    .filter(|_| a.cfg.on(Flag::Weather))
+                    .map_or('\u{e91b}', |f| menu_art::weather_code(f.now)),
+                "Погода",
+                weather.as_str(),
+                Open(View::Weather),
+            ),
             ('\u{ed14}', "QR-код с экрана", "", Open(View::Qr)),
+            ('\u{e8ea}', "Микшер звука", "", Open(View::Mixer)),
             ('\u{e713}', "Настройки", "", Open(View::Settings)),
             ('\u{e790}', "Оформление", "", Open(View::Look)),
             ('\u{e7e8}', "Закрыть остров", "", Exit),
@@ -270,10 +439,14 @@ impl Ui<'_, '_> {
             },
             Open(View::Lyrics),
         );
-        let count = if self.a.cfg.on(Flag::Activities) {
-            self.a.activities.len().to_string()
-        } else {
+        let count = if !self.a.cfg.on(Flag::Activities) {
             "Выкл.".into()
+        } else if self.a.cfg.mode == Mode::Game {
+            "Пауза".into()
+        } else if self.a.activities.is_empty() {
+            "Вкл.".into()
+        } else {
+            self.a.activities.len().to_string()
         };
         self.row(
             140.,
@@ -299,15 +472,14 @@ impl Ui<'_, '_> {
         );
         self.toggle_row(380., '\u{e782}', "Запускать с Windows", None);
         let version = match &self.a.update {
-            Stage::Available(r) => r.version.clone(),
+            Stage::Available(r) => format!("v{}", r.info.version),
+            Stage::Downloading(done, info) => format!("{}%", info.percent(*done)),
             _ => format!("v{VERSION}"),
         };
         self.row(420., '\u{e896}', "Обновление", &version, Open(View::Update));
     }
     fn modes(&mut self) {
         self.header("ЭКРАН И РЕЖИМЫ");
-        self.c
-            .text(23., 55., "ПОКАЗЫВАТЬ НА ЭКРАНЕ", 10.5, DIM, 300.);
         let id = &self.a.cfg.monitor;
         let name = match id.as_str() {
             "" => "Основной",
@@ -317,49 +489,63 @@ impl Ui<'_, '_> {
                 .displays
                 .iter()
                 .find(|d| d.id == *id)
-                .map_or("Основной", |m| m.name.as_str()),
+                .map_or("Основной · резерв", |m| m.name.as_str()),
         };
-        self.c
-            .rounded(rect(17., 70., self.w - 34., 36.), 12., CHIP, 1.);
-        self.icon_button(
-            rect(18., 70., 38., 36.),
-            '\u{e76b}',
-            13.,
-            WHITE,
-            Monitor(-1),
+        let monitor = rect(10., 39., self.w - 20., 40.);
+        if self.hit(monitor, Monitor) {
+            self.c.rounded(monitor, 12., CHIP, 1.);
+        }
+        self.menu_glyph(30., 59., '\u{e7f4}', SECOND);
+        self.c.text(51., 58.5, "Монитор", 13.5, WHITE, 84.);
+        self.m.active |= self.m.display.draw(
+            self.c,
+            name,
+            self.a.now,
+            self.input.dt.is_none(),
+            self.w - 46.,
+            58.5,
         );
-        self.icon_button(
-            rect(self.w - 56., 70., 38., 36.),
-            '\u{e76c}',
-            13.,
-            WHITE,
-            Monitor(1),
-        );
-        self.c
-            .center(self.w * 0.5, 87., name, 14., WHITE, self.w - 122.);
-        self.toggle_row(131., '\u{e74a}', "Скрывать за краем", Some(Flag::AutoHide));
-        self.c.text(23., 163., "РЕЖИМ", 10.5, DIM, 200.);
-        let choices = [
-            ('\u{e8a5}', "Обычный", "Все эффекты и уведомления"),
-            ('\u{e7fc}', "Игровой", "Только важные уведомления"),
+        self.c.icon(self.w - 26., 59., '\u{e76c}', 11., DIM);
+        self.toggle_row(104., '\u{e74a}', "Скрывать за краем", Some(Flag::AutoHide));
+        self.c.line(22., 136., self.w - 22., 136., 1., WHITE, 0.14);
+        self.c.text(22., 155., "РЕЖИМ РАБОТЫ", 10.5, DIM, 300.);
+        for (i, (icon, title, desc)) in [
+            ('\u{e9bd}', "Обычный", "Без дополнительных ограничений"),
             (
-                '\u{e7e7}',
-                "Энергосбережение",
-                "Меньше анимаций и фоновая нагрузка ниже",
+                '\u{e708}',
+                "Игровой",
+                "Скрывает уведомления, упрощает эффекты",
             ),
-        ];
-        for (i, (ic, title, desc)) in choices.into_iter().enumerate() {
-            let y = 194. + i as f32 * 46.;
-            let b = rect(10., y - 22., self.w - 20., 44.);
+            (
+                '\u{e850}',
+                "Энергосбережение",
+                "До 30 кадров/с, уведомления остаются",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 191. + i as f32 * 50.;
+            let b = rect(10., y - 25., self.w - 20., 50.);
             let on = self.a.cfg.mode as usize == i;
             if self.hit(b, Choose(Choice::Mode, i as u32)) {
                 self.c.rounded(b, 12., CHIP, 1.);
             }
-            self.c.icon(30., y, ic, 16., if on { BLUE } else { DIM });
-            self.c.text(51., y - 8., title, 13.5, WHITE, 260.);
-            self.c.sub(51., y + 8., desc, 11.5, SECOND, 270.);
+            self.menu_glyph(30., y, icon, SECOND);
+            self.c.text(51., y - 8., title, 13.5, WHITE, self.w - 102.);
+            self.c.sub(51., y + 9., desc, 11.5, DIM, self.w - 102.);
+            self.c.ring(
+                self.w - 31.,
+                y,
+                8.25,
+                0.,
+                1.,
+                1.5,
+                WHITE,
+                if on { 1. } else { 0.35 },
+            );
             if on {
-                self.c.icon(self.w - 30., y, '\u{e73e}', 16., BLUE);
+                self.c.dot(self.w - 31., y, 5., WHITE, 1.);
             }
         }
     }
@@ -407,22 +593,199 @@ impl Ui<'_, '_> {
         }
     }
     fn slider(&mut self, b: Rect, value: f32, kind: Slider, col: u32) {
-        let hot = self.hit(b, Slide(kind));
-        let h = if hot { 7. } else { 5. };
-        let x = b.x + value.clamp(0., 1.) * b.w;
+        self.hit(b, Slide(kind));
+        let s = self.m.sliders.entry(kind).or_insert_with(|| Scrubber {
+            share: Spring::at(value),
+            ..Default::default()
+        });
+        if let Some(dt) = self.input.dt {
+            if self.input.slider == Some(kind) {
+                s.held_until = self.a.now + 0.14;
+            }
+            let held = self.a.now < s.held_until;
+            self.m.active |= s.share.step(value, dt, 520., 30.);
+            self.m.active |= if held {
+                s.press.step(1., dt, 900., 38.)
+            } else {
+                s.press.step(0., dt, 420., 17.)
+            };
+            self.m.active |= held;
+        } else {
+            s.share = Spring::at(value);
+            s.press = Spring::default();
+        }
+        let travel = b.w - 22.;
+        let x = b.x + 11. + s.share.value.clamp(0., 1.) * travel;
+        let y = b.cy();
+        let stretch = (s.share.speed.abs() * travel / 420.).min(1.);
+        let press = s.press.value.max(0.);
+        let w = 22. * (1. + 0.2 * press) * (1. + 0.32 * stretch);
+        let h = 14. * (1. + 0.32 * press) * (1. - 0.1 * stretch);
         self.c
-            .rounded(rect(b.x, b.cy() - h * 0.5, b.w, h), h * 0.5, 0x303035, 1.);
+            .rounded(rect(b.x + 8.5, y - 2.5, travel + 5., 5.), 2.5, WHITE, 0.14);
         self.c
-            .rounded(rect(b.x, b.cy() - h * 0.5, x - b.x, h), h * 0.5, col, 1.);
+            .rounded(rect(b.x + 8.5, y - 2.5, x - b.x - 6., 5.), 2.5, col, 0.9);
+        for layer in 1..=3 {
+            let spread = layer as f32 * (0.6 + 1.5 * press);
+            self.c.rounded(
+                rect(
+                    x - w * 0.5 - spread,
+                    y - h * 0.5 + 0.6 + press - spread,
+                    w + 2. * spread,
+                    h + 2. * spread,
+                ),
+                h / 2. + spread,
+                0,
+                0.1 + 0.05 * press,
+            );
+        }
+        let knob = rect(x - w * 0.5, y - h * 0.5, w, h);
+        if press > 0.01 {
+            self.c.rounded(knob, h * 0.5, WHITE, 0.46 * press);
+            self.c.rounded(
+                rect(knob.x + 0.8, knob.y + 0.8, w - 1.6, h - 1.6),
+                h * 0.5 - 0.8,
+                0,
+                0.85 * press,
+            );
+            let lens = 5. * (1. + 0.22 * press) * 1.08;
+            self.c.rounded(
+                rect(knob.x + 1., y - lens / 2., w - 2., lens),
+                lens / 2.,
+                WHITE,
+                0.14 * press,
+            );
+            self.c.rounded(
+                rect(knob.x + 1., y - lens / 2., w * 0.5 + 2., lens),
+                lens / 2.,
+                col,
+                0.9 * press,
+            );
+        }
+        self.c.rounded(knob, h * 0.5, WHITE, 1. - 0.9 * press);
+    }
+    fn preview_row(
+        &mut self,
+        y: f32,
+        icon: char,
+        title: &str,
+        choice: Choice,
+        labels: &[&str],
+        selected: u32,
+        fraction: f32,
+    ) {
+        let b = rect(9., y - 20., self.w - 18., 40.);
+        if self.hit(b, Preview(choice)) {
+            self.c.rounded(b, 12., WHITE, 0.11);
+        }
+        self.menu_glyph(30., y, icon, SECOND);
+        self.c.text(51., y, title, 13.5, WHITE, 120.);
+        let detail = match (choice, selected) {
+            (Choice::Change, 1) => "Волна по буквам",
+            (Choice::Change, 2) => "Барабан по словам",
+            (Choice::Backdrop, 3) => "Матрица и звёзды",
+            _ => labels[selected as usize],
+        };
         self.c
-            .rounded(rect(x - 7., b.cy() - 6., 14., 12.), 6., WHITE, 1.);
+            .right(self.w - 42., y, detail, 12.5, DIM, self.w - 203.);
+        let angle = fraction * std::f32::consts::FRAC_PI_2;
+        let (s, co) = angle.sin_cos();
+        let x = self.w - 26.;
+        for sign in [-1., 1.] {
+            self.c.line(
+                x + 2. * co,
+                y + 2. * s,
+                x - 2. * co - sign * 4. * s,
+                y - 2. * s + sign * 4. * co,
+                1.6,
+                DIM,
+                1.,
+            );
+        }
+        if fraction < 0.12 {
+            return;
+        }
+        let old = self.c.alpha;
+        self.c.alpha *= fraction;
+        let pitch = (self.w - 34.) / labels.len() as f32;
+        for (i, label) in labels.iter().enumerate() {
+            let tile = rect(19. + pitch * i as f32, y + 22., pitch - 4., 62. * fraction);
+            let action = Choose(choice, i as u32);
+            let hot = fraction > 0.85 && self.a.preview == Some(choice) && self.hit(tile, action);
+            let active = selected == i as u32;
+            self.c.rounded(
+                tile,
+                12.,
+                if active {
+                    WHITE
+                } else if hot {
+                    0x76767d
+                } else {
+                    0x39393e
+                },
+                1.,
+            );
+            self.c.rounded(
+                rect(tile.x + 1.4, tile.y + 1.4, tile.w - 2.8, tile.h - 2.8),
+                10.6,
+                if hot { 0x27272a } else { 0x141416 },
+                1.,
+            );
+            if fraction > 0.75 {
+                let picture = rect(tile.x + 4., tile.y + 3., tile.w - 8., tile.h - 23.);
+                if choice == Choice::Backdrop {
+                    backdrop::preview(self.c, self.a, picture, i as u32);
+                } else {
+                    compact::preview(
+                        self.c,
+                        picture,
+                        i as u32,
+                        if self.a.reduced_motion {
+                            1.
+                        } else {
+                            self.a.now as f32
+                        },
+                    );
+                }
+                self.c.center(
+                    tile.cx(),
+                    tile.y + tile.h - 12.,
+                    label,
+                    11.,
+                    if active { WHITE } else { SECOND },
+                    tile.w - 4.,
+                );
+            }
+        }
+        self.c.alpha = old;
     }
     fn look(&mut self) {
-        self.header("ОФОРМЛЕНИЕ");
         let cfg = &self.a.cfg;
+        let mut advance = |spring: &mut Spring, target: f32| {
+            if let Some(dt) = self.input.dt {
+                self.m.active |= spring.step(target, dt, 260., 30.);
+            } else {
+                *spring = Spring::at(target);
+            }
+            spring.value.max(0.)
+        };
+        let bg = advance(
+            &mut self.m.look.backdrop,
+            (self.a.preview == Some(Choice::Backdrop)) as u8 as f32,
+        )
+        .min(1.);
+        let change = advance(
+            &mut self.m.look.change,
+            (self.a.preview == Some(Choice::Change)) as u8 as f32,
+        )
+        .min(1. - bg);
+        let extra = 72. * (bg + change);
+        let scroll = advance(&mut self.m.look.scroll, (self.a.scroll as f32).min(extra)).min(extra);
+        self.header("ОФОРМЛЕНИЕ");
+        let saved = self.c.alpha;
         for (i, (ic, name, val, lbl, kind)) in [
             (
-                '\u{e740}',
+                '\u{e799}',
                 "Размер",
                 (cfg.scale as f32 - 85.) / 45.,
                 format!("{}%", cfg.scale),
@@ -439,24 +802,29 @@ impl Ui<'_, '_> {
         .into_iter()
         .enumerate()
         {
-            let y = 56. + 40. * i as f32;
-            self.c.icon(30., y, ic, 15., SECOND);
+            let y = 62. + 40. * i as f32 - scroll;
+            if y < 51. {
+                continue;
+            }
+            self.c.alpha = saved * ((y - 51.) / 10.).clamp(0., 1.);
+            self.menu_glyph(30., y, ic, SECOND);
             self.c.text(51., y - 0.5, name, 13.5, WHITE, 121.);
-            self.slider(rect(184., y - 16., 96., 32.), val, kind, WHITE);
+            self.slider(rect(178., y - 16., 96., 32.), val, kind, WHITE);
             self.c.right(self.w - 19., y - 0.5, &lbl, 13., SECOND, 58.);
         }
-        self.toggle_row(136., '\u{e945}', "Стекло", Some(Flag::Glass));
-        self.toggle_row(176., '\u{ed15}', "Кот Бас", Some(Flag::Bass));
+        self.c.alpha = saved;
+        self.toggle_row(142. - scroll, '\u{e945}', "Стекло", Some(Flag::Glass));
+        self.toggle_row(182. - scroll, '\u{ed15}', "Кот Бас", Some(Flag::Bass));
         self.segments(
-            216.,
-            '\u{e9d9}',
+            222. - scroll,
+            '\u{e9e9}',
             "Эквалайзер",
             &["Полоски", "Матрица"],
             cfg.on(Flag::Dots) as u32,
             Choice::Dots,
         );
         self.segments(
-            256.,
+            262. - scroll,
             '\u{e8ec}',
             "Полоса трека",
             &["Сплошная", "По строкам"],
@@ -464,39 +832,53 @@ impl Ui<'_, '_> {
             Choice::LineBar,
         );
         self.segments(
-            296.,
-            '\u{e7c9}',
+            302. - scroll,
+            '\u{e962}',
             "Под курсором",
             &["Лупа", "Строка", "Волна"],
             cfg.seek_hover,
             Choice::SeekHover,
         );
-        self.row(
-            336.,
-            '\u{e945}',
+        self.preview_row(
+            342. - scroll,
+            '\u{e734}',
             "Фон плеера",
-            ["Свечение", "Матрица", "Звёзды", "Вместе"][cfg.backdrop as usize],
-            Choose(Choice::Backdrop, (cfg.backdrop + 1) % 4),
+            Choice::Backdrop,
+            &["Свечение", "Матрица", "Звёзды", "Вместе"],
+            cfg.backdrop,
+            bg,
         );
-        self.row(
-            376.,
-            '\u{e8fd}',
+        self.preview_row(
+            382. + 72. * bg - scroll,
+            '\u{e8a5}',
             "Смена строки",
-            ["Плавно", "Волна", "Барабан"][cfg.lyric_change as usize],
-            Choose(Choice::Change, (cfg.lyric_change + 1) % 3),
+            Choice::Change,
+            &["Плавно", "Волна", "Барабан"],
+            cfg.lyric_change,
+            change,
         );
-        self.c.icon(30., 410., '\u{e790}', 15., SECOND);
-        self.c.text(51., 410., "Акцентный цвет", 13.5, WHITE, 170.);
+        let y = 422. + extra - scroll;
+        if y > self.h - 20. {
+            return;
+        }
+        self.menu_glyph(30., y, '\u{e2b1}', SECOND);
+        self.c.text(51., y, "Акцентный цвет", 13.5, WHITE, 170.);
         let current = COLORS.iter().position(|v| *v == cfg.accent).unwrap_or(0);
         self.c
-            .right(self.w - 20., 410., COLOR_NAMES[current], 13., SECOND, 130.);
+            .right(self.w - 20., y, COLOR_NAMES[current], 13., SECOND, 130.);
+        if y + 49. > self.h {
+            return;
+        }
         for (i, col) in COLORS.into_iter().enumerate() {
             let x = 32. + i as f32 * (self.w - 64.) / 9.;
-            let hot = self.hit(rect(x - 15., 420., 30., 31.), Choose(Choice::Accent, col));
+            let hot = self.hit(
+                rect(x - 15., y + 18., 30., 31.),
+                Choose(Choice::Accent, col),
+            );
             if i == current || hot {
                 self.c.ring(
                     x,
-                    437.,
+                    y + 34.,
                     11.,
                     0.,
                     1.,
@@ -507,125 +889,189 @@ impl Ui<'_, '_> {
             }
             if i == 0 {
                 for j in 0..7 {
-                    self.c
-                        .ring(x, 437., 4.2, j as f32 / 7., 1. / 7., 6.5, COLORS[2 + j], 1.);
+                    self.c.ring(
+                        x,
+                        y + 34.,
+                        4.2,
+                        j as f32 / 7.,
+                        1. / 7.,
+                        6.5,
+                        COLORS[2 + j],
+                        1.,
+                    );
                 }
             } else {
-                self.c.dot(x, 437., 7.5, col, 1.);
+                self.c.dot(x, y + 34., 7.5, col, 1.);
             }
         }
     }
+    fn timer_button(&mut self, i: usize, area: Rect, action: Action, base: f32) -> f32 {
+        let hot = self.hit(area, action);
+        let pressed = hot && self.input.pressed;
+        let spring = &mut self.m.timer_buttons[i];
+        if let Some(dt) = self.input.dt {
+            self.m.active |= if pressed {
+                spring.step(0.91, dt, 1900., 70.)
+            } else {
+                spring.step(1., dt, 500., 25.)
+            };
+        }
+        let scale = spring.value;
+        let (w, h, r) = if i < 2 {
+            (34., 34., 17.)
+        } else {
+            (area.w, area.h, 10.)
+        };
+        let b = rect(
+            area.cx() - w * scale * 0.5,
+            area.cy() - h * scale * 0.5,
+            w * scale,
+            h * scale,
+        );
+        self.c.rounded(
+            b,
+            r * scale,
+            WHITE,
+            base + if pressed {
+                0.13
+            } else if hot {
+                0.06
+            } else {
+                0.
+            },
+        );
+        scale
+    }
     fn timer_setup(&mut self) {
-        self.header("ТАЙМЕР");
-        self.icon_button(
-            rect(18., 40., 44., 44.),
-            '\u{e738}',
-            16.,
-            WHITE,
-            Minutes(-1),
-        );
-        self.icon_button(
-            rect(self.w - 62., 40., 44., 44.),
-            '\u{e710}',
-            16.,
-            WHITE,
-            Minutes(1),
-        );
-        self.c.center(
-            self.w * 0.5,
-            56.,
-            &format!("{}:00", self.a.minutes),
-            39.,
-            WHITE,
-            200.,
-        );
-        for (i, n) in [5, 10, 15, 25, 45].into_iter().enumerate() {
-            let on = n == self.a.minutes;
-            self.button(
-                rect(16. + i as f32 * 64.5, 92., 59., 28.),
+        self.c.text(22., 21., "ТАЙМЕР", 11., DIM, 200.);
+        for (i, x) in [36., self.w - 36.].into_iter().enumerate() {
+            let s = self.timer_button(
+                i,
+                rect(x - 22., 37., 44., 44.),
+                Minutes(if i == 0 { -1 } else { 1 }),
+                0.12,
+            );
+            self.c
+                .line(x - 6.5 * s, 59., x + 6.5 * s, 59., 2. * s, WHITE, 1.);
+            if i > 0 {
+                self.c
+                    .line(x, 59. - 6.5 * s, x, 59. + 6.5 * s, 2. * s, WHITE, 1.);
+            }
+        }
+        self.m.active |=
+            self.m
+                .digits
+                .setup
+                .setup(self.c, self.a.now, self.w * 0.5, self.a.minutes);
+        for (i, n) in PRESETS.into_iter().enumerate() {
+            let on = (n == self.a.minutes) as u8 as f32;
+            let p = &mut self.m.presets[i];
+            if let Some(dt) = self.input.dt {
+                self.m.active |= p.step(on, dt, 720., 48.);
+            }
+            let base = 0.11 + 0.15 * p.value;
+            let b = rect(16. + i as f32 * 64.8, 91., 58.8, 30.);
+            let scale = self.timer_button(i + 2, b, Preset(n), base);
+            self.c.center(
+                b.cx(),
+                b.cy() - 0.5,
                 &format!("{n} мин"),
-                if on { 0x432d0f } else { CHIP },
-                if on { ORANGE } else { WHITE },
-                12.,
-                Preset(n),
+                12. * scale,
+                WHITE,
+                b.w - 4.,
             );
         }
         self.button(
-            rect(16., 131., self.w - 32., 39.),
+            rect(16., 131., self.w - 32., 36.),
             "Запустить",
             ORANGE,
             0,
-            14.,
+            13.5,
             Start,
         );
     }
     fn mixer(&mut self) {
+        use crate::app::{MIXER_ROWS, SYSTEM_SOUNDS};
+        use unicode_segmentation::UnicodeSegmentation;
         self.header("МИКШЕР ЗВУКА");
         let audio = &self.a.audio;
-        self.highlight(39., 48., 1 + audio.apps.len().min(7));
+        if audio.device_id.is_empty() && audio.master.label.is_empty() && audio.apps.is_empty() {
+            self.c.center(
+                self.w * 0.5,
+                70.,
+                "Нет устройства вывода",
+                13.,
+                DIM,
+                self.w - 36.,
+            );
+            return;
+        }
+        self.m
+            .sliders
+            .retain(|kind, _| matches!(kind,Slider::Volume(id) if audio.channel(*id).is_some()));
+        self.highlight(46., 42., 1 + audio.apps.len().min(MIXER_ROWS));
         for (i, ch) in std::iter::once(&audio.master)
-            .chain(audio.apps.iter().skip(self.a.scroll).take(7))
+            .chain(audio.apps.iter().skip(self.a.scroll).take(MIXER_ROWS))
             .enumerate()
         {
-            let y = 63. + i as f32 * 48.;
-            let icon = if ch.muted {
-                '\u{e74f}'
-            } else if i == 0 {
-                '\u{e995}'
-            } else {
-                '\u{e8d6}'
-            };
-            self.icon_button(
-                rect(14., y - 17., 34., 34.),
-                icon,
-                17.,
-                if ch.muted { RED } else { WHITE },
-                Mute(ch.id),
-            );
-            let label = if i == 0 && ch.label.is_empty() {
+            let y = 67. + i as f32 * 42.;
+            let tint = if ch.muted { 0xff807a } else { WHITE };
+            let hot = self.hit(rect(14., y - 19., 36., 38.), Mute(ch.id));
+            if hot {
+                self.c.dot(32., y, 15., WHITE, 0.12);
+            }
+            if i == 0 {
+                let icon = if ch.muted || ch.level < 0.005 {
+                    '\u{e74f}'
+                } else if ch.level < 0.5 {
+                    '\u{e993}'
+                } else {
+                    '\u{e995}'
+                };
+                self.c.icon(32., y, icon, 19., tint);
+            } else if ch.id == SYSTEM_SOUNDS {
+                self.c.icon(32., y, '\u{e782}', 18., tint);
+            } else if ch.id == std::process::id() {
+                self.c.menu_icon(32., y, '\u{e7eb}', 19., tint, -1.);
+            } else if let Some((name, img)) = self.assets.icons.get(&ch.id)
+                && name == &ch.label
+            {
+                self.c.picture(img, rect(22., y - 10., 20., 20.), 0., 1.);
+            } else if let Some(first) = ch.label.graphemes(true).next() {
+                self.c.center(32., y, &first.to_uppercase(), 14., tint, 30.);
+            }
+            let label = if i == 0 {
                 "Общая громкость"
             } else {
                 &ch.label
             };
-            self.c.text(57., y - 9., label, 12.7, WHITE, self.w - 142.);
-            self.c.right(
-                self.w - 22.,
-                y,
-                &format!("{}%", (ch.level * 100.).round()),
-                12.,
-                SECOND,
-                50.,
-            );
+            self.c.text(50., y - 0.5, label, 13., tint, self.w - 274.);
             self.slider(
-                rect(60., y - 1., self.w - 138., 22.),
+                rect(self.w - 205., y - 12., 124., 24.),
                 ch.level,
                 Slider::Volume(ch.id),
                 if ch.muted { MUTED } else { WHITE },
+            );
+            if i != 0 && ch.muted {
+                self.c.icon(self.w - 59., y, '\u{e74f}', 13., tint);
+            }
+            self.c.right(
+                self.w - 18.,
+                y - 0.5,
+                &format!("{}%", (ch.level * 100.).round()),
+                12.,
+                tint,
+                35.,
             );
         }
         if audio.apps.is_empty() {
             self.c.center(
                 self.w * 0.5,
-                112.,
-                "Нет активных приложений",
-                12.,
+                109.,
+                "Запустите звук в приложении",
+                13.,
                 DIM,
-                300.,
-            );
-        }
-        if audio.apps.len() > 7 {
-            self.c.right(
-                self.w - 21.,
-                22.,
-                &format!(
-                    "{}–{} / {}",
-                    self.a.scroll + 1,
-                    self.a.scroll + 7,
-                    audio.apps.len()
-                ),
-                11.,
-                DIM,
-                92.,
+                self.w - 36.,
             );
         }
     }
@@ -653,128 +1099,16 @@ impl Ui<'_, '_> {
             .activities
             .iter()
             .skip(self.a.scroll)
-            .take(6)
+            .take(crate::app::ACTIVITY_ROWS)
             .enumerate()
         {
-            let y = 109. + 52. * i as f32;
-            self.c.arc(
-                35.,
-                y,
-                11.,
-                task.percent.map_or(0.3, |p| p as f32 / 100.),
-                2.6,
-                if task.waiting { DIM } else { BLUE },
-            );
-            self.c.icon(
-                35.,
-                y,
-                if task.download {
-                    '\u{e896}'
-                } else {
-                    '\u{e8c8}'
-                },
-                10.,
-                WHITE,
-            );
+            let y = 109. + 54. * i as f32;
+            media_spot::activity(self.c, task, 33., y, 22., self.a);
             self.c
                 .text(58., y - 8., &task.name, 13.5, WHITE, self.w - 158.);
             self.c
-                .sub(58., y + 9., &task.detail, 12., DIM, self.w - 96.);
-            self.c
-                .right(self.w - 20., y - 8., &task.amount, 12., BLUE, 82.);
-        }
-    }
-    fn shelf(&mut self) {
-        self.header("ПОЛКА");
-        self.icon_button(
-            rect(self.w - 126., 10., 25., 25.),
-            '\u{e710}',
-            12.,
-            WHITE,
-            PickFiles,
-        );
-        self.button(
-            rect(self.w - 94., 10., 75., 25.),
-            "Очистить",
-            CHIP,
-            SECOND,
-            11.,
-            Clear,
-        );
-        let b = rect(16., 43., self.w - 32., 77.);
-        if self.a.cfg.shelf.is_empty() || self.a.dragging_files {
-            let hot = self.hit(b, PickFiles);
-            self.c.rounded(
-                b,
-                16.,
-                if self.a.dragging_files {
-                    0x14405e
-                } else {
-                    CHIP
-                },
-                if hot { 1. } else { 0.76 },
-            );
-            self.c.center(
-                b.cx(),
-                b.cy() - 10.,
-                "Перетащите сюда файлы",
-                13.,
-                WHITE,
-                b.w,
-            );
-            self.c.center(
-                b.cx(),
-                b.cy() + 10.,
-                "или нажмите, чтобы выбрать",
-                11.5,
-                DIM,
-                b.w,
-            );
-            return;
-        }
-        for (n, (i, path)) in self
-            .a
-            .cfg
-            .shelf
-            .iter()
-            .enumerate()
-            .skip(self.a.scroll)
-            .take(5)
-            .enumerate()
-        {
-            let x = 22. + n as f32 * 70.;
-            let b = rect(x, 44., 56., 56.);
-            let hot = self.hit(rect(x - 4., 40., 64., 81.), File(i));
-            if let Some(p) = self.assets.thumbs.get(path) {
-                self.c.picture(p, b, 13., None, 1.);
-            } else {
-                self.c.rounded(b, 13., CHIP, 1.);
-                self.c.icon(b.cx(), b.cy() - 4., '\u{e8a5}', 24., WHITE);
-                self.c.center(
-                    b.cx(),
-                    b.cy() + 15.,
-                    &path
-                        .extension()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_uppercase(),
-                    9.,
-                    SECOND,
-                    48.,
-                );
-            }
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            self.c.center(b.cx(), 112., &name, 10.5, SECOND, 66.);
-            if hot {
-                self.c.dot(x + 52., 46., 9., 0x4b4b51, 1.);
-                self.icon_button(
-                    rect(x + 43., 37., 18., 18.),
-                    '\u{e711}',
-                    8.,
-                    WHITE,
-                    Remove(i),
-                );
-            }
+                .sub(58., y + 9., &task.detail, 12., DIM, self.w - 158.);
+            self.c.right(self.w - 22., y, &task.amount, 14., GREEN, 82.);
         }
     }
     fn weather(&mut self) {
@@ -785,60 +1119,101 @@ impl Ui<'_, '_> {
             && on
         {
             let now = report.now;
-            sky(self.c, 41., 74., now, 30.);
-            self.c
-                .text(67., 69., &format!("{}°", now.degrees), 36., WHITE, 93.);
-            self.c.text(166., 57., now.sky.label(), 15., WHITE, 152.);
-            self.c.sub(
-                166.,
-                76.,
-                &format!("Ощущается как {}°", report.feels),
-                12.,
-                SECOND,
-                152.,
+            self.m.active |= self.m.age < menu_art::DURATION && !self.a.reduced_motion;
+            self.c.weather_icon(41., 72., now, 38., self.m.age);
+            self.m.active |= self.m.digits.weather.draw(
+                self.c,
+                a.now,
+                70.,
+                70.,
+                &temperature(now.degrees),
+                40.,
+                WHITE,
+                105.,
+                0.,
             );
-            self.c.sub(
-                166.,
-                93.,
+            self.c
+                .right(self.w - 22., 55., now.sky.label(), 13.5, WHITE, 144.);
+            self.c.label(
+                self.w - 22.,
+                74.,
+                &format!("Ощущается как {}", temperature(report.feels)),
+                12.,
+                Face::Regular,
+                DIM,
+                144.,
+                1.,
+            );
+            self.c.label(
+                self.w - 22.,
+                91.,
                 &format!("Ветер {} м/с", report.wind),
                 12.,
-                SECOND,
-                152.,
+                Face::Regular,
+                DIM,
+                144.,
+                1.,
             );
             for (i, h) in report.hours.iter().enumerate() {
                 let x = 47. + i as f32 * 61.5;
                 self.c
                     .center(x, 122., &format!("{:02}:00", h.at), 11., DIM, 57.);
-                sky(self.c, x, 145., *h, 18.);
                 self.c
-                    .center(x, 169., &format!("{}°", h.degrees), 14., WHITE, 54.);
+                    .menu_icon(x, 145., menu_art::weather_code(*h), 18., WHITE, self.m.age);
+                self.c
+                    .center(x, 169., &temperature(h.degrees), 13., WHITE, 54.);
             }
         } else {
-            self.c.center(
-                self.w * 0.5,
-                66.,
-                if on {
-                    &a.weather_info
-                } else {
-                    "Погода выключена"
-                },
-                15.,
-                WHITE,
-                self.w - 28.,
-            );
-            let (label, action) = if on {
-                ("Обновить", RefreshWeather)
+            let (title, lines, label) = if !on {
+                (
+                    "Погода выключена",
+                    ["Остров не узнаёт, где вы, и ничего", "не запрашивает"],
+                    "Включить",
+                )
             } else {
-                ("Включить", Toggle(Flag::Weather))
+                match a.weather_issue {
+                    Some(Issue::NoLocation) => (
+                        "Нет доступа к месту",
+                        [
+                            "Включите в Windows доступ к расположению",
+                            "для классических приложений или выберите город",
+                        ],
+                        "Открыть параметры",
+                    ),
+                    Some(Issue::Unavailable) => (
+                        "Не получилось",
+                        ["Остров попробует ещё раз сам", ""],
+                        "Попробовать сейчас",
+                    ),
+                    None => ("Узнаю погоду…", ["", ""], ""),
+                }
             };
-            self.button(rect(100., 92., 140., 32.), label, CHIP, WHITE, 13., action);
+            self.c.text(22., 59., title, 21., WHITE, self.w - 44.);
+            if !label.is_empty() {
+                for (i, line) in lines.iter().enumerate() {
+                    self.c
+                        .sub(22., 84. + i as f32 * 17., line, 12., DIM, self.w - 44.);
+                }
+                self.button(
+                    rect(14., self.h - 100., self.w - 28., 36.),
+                    label,
+                    CHIP,
+                    WHITE,
+                    13.5,
+                    if on {
+                        RefreshWeather
+                    } else {
+                        Toggle(Flag::Weather)
+                    },
+                );
+            }
         }
         let y = self.h - 34.;
         let b = rect(15., y - 19., self.w - 30., 38.);
         if self.hit(b, Open(View::Place)) {
             self.c.rounded(b, 12., CHIP, 1.);
         }
-        self.c.icon(30., y, '\u{e707}', 15., DIM);
+        self.menu_glyph(30., y, '\u{e718}', DIM);
         self.c.text(51., y, "Место", 13., WHITE, 70.);
         self.c.right(
             self.w - 46.,
@@ -852,153 +1227,79 @@ impl Ui<'_, '_> {
     }
     fn place(&mut self) {
         self.header("МЕСТО");
-        self.row(
-            57.,
-            '\u{e707}',
+        let a = self.a;
+        let automatic = rect(10., 39., self.w - 20., 40.);
+        if self.hit(automatic, SetPlace(None)) {
+            self.c.rounded(automatic, 12., CHIP, 1.);
+        }
+        self.menu_glyph(30., 59., '\u{e707}', SECOND);
+        self.c.text(
+            51.,
+            58.5,
             "Определять автоматически",
-            "",
-            SetPlace(None),
+            13.5,
+            WHITE,
+            self.w - 100.,
         );
-        if self.a.cfg.place.is_none() {
-            self.c.icon(self.w - 52., 57., '\u{e73e}', 12., BLUE);
+        if a.cfg.place.is_none() {
+            self.c.icon(self.w - 29., 59., '\u{e73e}', 14., WHITE);
         }
-        let b = rect(17., 82., self.w - 34., 35.);
+        let b = rect(12., 85., self.w - 24., 36.);
         self.hit(b, Search);
-        self.c.rounded(b, 11., CHIP, 1.);
-        self.c.icon(34., 99., '\u{e721}', 14., DIM);
-        let empty = self.a.search.is_empty();
-        let query = if empty {
-            "Найти город"
+        self.c.rounded(b, 12., CHIP, 1.);
+        self.menu_glyph(32., 103., '\u{e721}', SECOND);
+        let query = &a.search;
+        let text = query.text();
+        let width = b.w - TEXT_INSET - 13.;
+        let measure =
+            |c: &mut Canvas<'_>, pos: usize| c.measure(&text[..pos], CITY_SIZE, Face::Regular);
+        let caret = measure(self.c, query.caret());
+        let origin = b.x + TEXT_INSET;
+        let scroll = &mut self.m.city_scroll;
+        *scroll = scroll.clamp((caret - width + 2.).max(0.), caret);
+        if *scroll > 0. {
+            *scroll = scroll.min((measure(self.c, text.len()) - width + 2.).max(0.));
+        }
+        let x = origin - *scroll;
+        self.c.clip = Some(rect(origin - 1., 89., width + 1., 28.));
+        if text.is_empty() {
+            self.c.sub(x, 102.5, "Найти город", CITY_SIZE, DIM, width);
         } else {
-            &self.a.search
-        };
-        self.c.sub(
-            49.,
-            99.,
-            query,
-            14.,
-            if empty { DIM } else { WHITE },
-            b.w - 52.,
-        );
-        if ((self.a.now * 2.) as u32).is_multiple_of(2) {
-            let w = if empty {
-                0.
-            } else {
-                self.c.measure(query, 14., Face::Regular).min(b.w - 49.)
-            };
-            self.c.line(49. + w, 91., 49. + w, 107., 1.3, BLUE, 1.);
+            let sel = query.selection();
+            if !sel.is_empty() {
+                let left = (x + measure(self.c, sel.start)).max(origin);
+                let right = (x + measure(self.c, sel.end)).min(origin + width);
+                self.c
+                    .rounded(rect(left, 94., right - left, 18.), 1., BLUE, 0.40);
+            }
+            self.c.sub(x, 102.5, text, CITY_SIZE, WHITE, f32::MAX);
         }
-        if self.a.results.is_empty() {
-            self.c.center(
-                self.w * 0.5,
-                137.,
-                &self.a.search_info,
-                12.,
-                DIM,
-                self.w - 26.,
-            );
+        if query.selection().is_empty() && ((a.now * 2.) as u32).is_multiple_of(2) {
+            self.c.line(x + caret, 95., x + caret, 111., 1.3, WHITE, 1.);
         }
-        for (i, p) in self.a.results.iter().take(5).enumerate() {
-            let y = 145. + i as f32 * 43.;
-            let b = rect(12., y - 20., self.w - 24., 41.);
+        self.c.clip = None;
+        let cities = a.cities();
+        if cities.is_empty() && !a.search_info.is_empty() {
+            self.c
+                .sub(24., 137., &a.search_info, 12., DIM, self.w - 48.);
+        }
+        for (i, p) in cities.iter().take(5).enumerate() {
+            let y = 145. + i as f32 * 40.;
+            let b = rect(10., y - 20., self.w - 20., 40.);
             if self.hit(b, SetPlace(Some(i))) {
-                self.c.rounded(b, 10., CHIP, 1.);
+                self.c.rounded(b, 12., CHIP, 1.);
             }
-            self.c.text(25., y - 8., &p.name, 14., WHITE, b.w - 40.);
-            self.c.sub(25., y + 9., &p.region, 12., SECOND, b.w - 40.);
+            let chosen = a.cfg.place.as_ref() == Some(p);
+            let max = self.w - if chosen { 68. } else { 44. };
+            let name = self.c.measure(&p.name, 13.5, Face::Bold).min(max);
+            self.c.text(22., y, &p.name, 13.5, WHITE, max);
+            if name + 18. < max {
+                self.c
+                    .sub(30. + name, y + 0.5, &p.region, 12., DIM, max - name - 8.);
+            }
+            if chosen {
+                self.c.icon(self.w - 29., y, '\u{e73e}', 14., WHITE);
+            }
         }
     }
-    fn update(&mut self) {
-        self.header("ОБНОВЛЕНИЕ");
-        let (label, detail, button, action) = match &self.a.update {
-            Stage::Idle => (
-                "Проверить обновления".into(),
-                format!("Ваша версия · {VERSION}"),
-                "Проверить",
-                Some(Check),
-            ),
-            Stage::Checking => (
-                "Проверяю версию…".into(),
-                format!("Установлена {VERSION}"),
-                "",
-                None,
-            ),
-            Stage::Current => (
-                "Установлена последняя версия".into(),
-                format!("Dynamic Island · {VERSION}"),
-                "Проверить снова",
-                Some(Check),
-            ),
-            Stage::Failed(s) => (
-                "Обновление недоступно".into(),
-                s.clone(),
-                "Повторить",
-                Some(Check),
-            ),
-            Stage::Downloading(done, total) => (
-                "Загрузка…".into(),
-                format!(
-                    "{} из {}",
-                    crate::activity::bytes(*done),
-                    crate::activity::bytes(*total)
-                ),
-                "",
-                None,
-            ),
-            Stage::Available(r) => {
-                for (i, line) in r.notes.iter().enumerate() {
-                    self.c.sub(
-                        22.,
-                        99. + i as f32 * 24.,
-                        &format!("•  {line}"),
-                        12.5,
-                        SECOND,
-                        self.w - 44.,
-                    );
-                }
-                (
-                    format!("Доступна {}", r.version),
-                    format!("Текущая версия · {VERSION}"),
-                    "Обновить и перезапустить",
-                    Some(Install),
-                )
-            }
-        };
-        self.c.text(22., 54., &label, 16., WHITE, self.w - 44.);
-        self.c.sub(22., 76., &detail, 12.5, SECOND, self.w - 44.);
-        if let Some(a) = action {
-            self.button(
-                rect(18., self.h - 54., self.w - 36., 36.),
-                button,
-                WHITE,
-                0,
-                13.,
-                a,
-            );
-        } else {
-            self.c.ring(
-                self.w / 2.,
-                115.,
-                10.,
-                self.a.now as f32,
-                0.7,
-                2.,
-                WHITE,
-                1.,
-            );
-        }
-    }
-}
-
-pub(super) fn sky(c: &mut Canvas<'_>, x: f32, y: f32, h: Hour, size: f32) {
-    let (ic, color) = match h.sky {
-        Sky::Clear if h.night => ('\u{e708}', VIOLET),
-        Sky::Clear => ('\u{e706}', 0xffd54a),
-        Sky::Cloudy | Sky::Overcast => ('\u{e753}', 0xdce8fa),
-        Sky::Rain => ('\u{e9c4}', BLUE),
-        Sky::Fog => ('\u{e9c3}', SECOND),
-        Sky::Snow => ('\u{e9c8}', WHITE),
-        Sky::Storm => ('\u{e9c6}', 0xffd54a),
-    };
-    c.icon(x, y, ic, size, color);
 }

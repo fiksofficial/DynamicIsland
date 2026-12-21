@@ -86,20 +86,35 @@ pub enum Gesture {
     Skip(i32),
     Cancel,
 }
-pub fn gesture(dx: f32, dy: f32, vx: f32, vy: f32) -> Gesture {
-    let far = |d: f32, v: f32, enough: f32| (d >= 12. && v >= 550.) || (d >= enough && v > -275.);
-    if dx.abs().max(dy.abs()) < 5. {
-        Gesture::Tap
-    } else if dx.abs() > dy.abs() {
-        if far(dx.abs(), vx * dx.signum(), 40.) {
-            Gesture::Skip(-dx.signum() as i32)
-        } else {
-            Gesture::Cancel
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Grab {
+    #[default]
+    Held,
+    Pull,
+    Lean,
+}
+impl Grab {
+    pub fn update(&mut self, dx: f32, dy: f32) {
+        if *self == Self::Held && dx.abs().max(dy.abs()) >= 5. {
+            *self = if dx.abs() > dy.abs() {
+                Self::Lean
+            } else {
+                Self::Pull
+            };
         }
-    } else if far(dy, vy, 42.) {
-        Gesture::Pull
-    } else {
-        Gesture::Cancel
+    }
+    pub fn release(mut self, dx: f32, dy: f32, vx: f32, vy: f32) -> Gesture {
+        self.update(dx, dy);
+        let far =
+            |d: f32, v: f32, enough: f32| (d >= 12. && v >= 550.) || (d >= enough && v > -275.);
+        match self {
+            Self::Held => Gesture::Tap,
+            Self::Lean if far(dx.abs(), vx * dx.signum(), 40.) => {
+                Gesture::Skip(-dx.signum() as i32)
+            }
+            Self::Pull if far(dy, vy, 42.) => Gesture::Pull,
+            _ => Gesture::Cancel,
+        }
     }
 }
 
@@ -108,12 +123,23 @@ mod tests {
     use super::*;
     #[test]
     fn drag_and_flick_thresholds() {
+        let gesture = |x, y, vx, vy| Grab::Held.release(x, y, vx, vy);
         assert_eq!(gesture(2., 3., 0., 0.), Gesture::Tap);
         assert_eq!(gesture(-40., 2., 0., 0.), Gesture::Skip(1));
         assert_eq!(gesture(15., 1., 560., 0.), Gesture::Skip(-1));
         assert_eq!(gesture(45., 1., -500., 0.), Gesture::Cancel);
         assert_eq!(gesture(0., 42., 0., 0.), Gesture::Pull);
         assert_eq!(gesture(0., -100., 0., 0.), Gesture::Cancel);
+    }
+    #[test]
+    fn captured_axis_does_not_turn_into_a_skip_or_tap() {
+        let mut grab = Grab::Held;
+        grab.update(3., 5.);
+        grab.update(80., 3.);
+        assert_eq!(grab.release(80., 3., 900., 0.), Gesture::Cancel);
+        assert_eq!(grab.release(0., 0., 0., 0.), Gesture::Cancel);
+        assert_eq!(grab.release(100., 45., 0., 0.), Gesture::Pull);
+        assert_eq!(Grab::Lean.release(-41., 99., 0., 850.), Gesture::Skip(1));
     }
     #[test]
     fn spring_settles_after_hiccup() {
@@ -134,5 +160,12 @@ mod tests {
         assert!(hit.iter().any(|f| f.0 > 0.95));
         assert!(hit[14..].iter().all(|f| f.0 == 0.));
         assert!(hit[15].1 > 0.5);
+        for _ in 0..12 {
+            r.advance(0.05, 0.02);
+        }
+        for _ in 0..15 {
+            r.advance(0.85, 0.02);
+        }
+        assert!(r.advance(0.85, 0.02).1 < -0.5);
     }
 }

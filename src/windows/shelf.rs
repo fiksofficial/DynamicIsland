@@ -189,13 +189,24 @@ pub fn drag(hwnd: HWND, path: &Path) -> bool {
     DRAGGING_OUT.set(false);
     result.is_ok_and(|effect| effect != DROPEFFECT_NONE)
 }
-pub fn thumbnail(path: &Path) -> Option<tiny_skia::Pixmap> {
+pub fn thumbnail(path: &Path) -> Option<crate::ui::ShelfPicture> {
+    use crate::ui::ShelfPicture;
+    shell_image(path, 112, SIIGBF_THUMBNAILONLY)
+        .and_then(ShelfPicture::photo)
+        .or_else(|| shell_image(path, 96, SIIGBF_ICONONLY).map(ShelfPicture::Icon))
+}
+pub(super) fn channel_icon(pid: u32, name: &str) -> Option<tiny_skia::Pixmap> {
+    shell_image(
+        &super::system::channel_path(pid, name)?,
+        40,
+        SIIGBF_ICONONLY,
+    )
+}
+fn shell_image(path: &Path, size: i32, flags: SIIGBF) -> Option<tiny_skia::Pixmap> {
     unsafe {
         let item: IShellItemImageFactory =
             SHCreateItemFromParsingName(&shell_name(path), None).ok()?;
-        let bitmap = item
-            .GetImage(SIZE { cx: 112, cy: 112 }, SIIGBF_BIGGERSIZEOK)
-            .ok()?;
+        let bitmap = item.GetImage(SIZE { cx: size, cy: size }, flags).ok()?;
         let picture = graphics::shell_bitmap(bitmap);
         let _ = DeleteObject(bitmap.into());
         picture
@@ -219,6 +230,24 @@ mod tests {
         assert_eq!(effect(DROPEFFECT_COPY, false), DROPEFFECT_NONE);
     }
 
+    #[test]
+    fn mixer_rejects_a_recycled_pid_and_loads_the_actual_process_icon() {
+        let _apt = super::super::Apartment::mta().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let pid = std::process::id();
+        assert!(channel_icon(pid, "closed-player").is_none());
+        let picture = channel_icon(pid, exe.file_stem().unwrap().to_str().unwrap()).unwrap();
+        assert!(picture.pixels().iter().any(|p| p.alpha() > 128));
+    }
+    #[test]
+    fn documents_without_a_photo_use_the_shell_icon() {
+        let _apt = super::super::Apartment::mta().unwrap();
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let Some(crate::ui::ShelfPicture::Icon(img)) = thumbnail(&file) else {
+            panic!("missing document icon")
+        };
+        assert!(img.pixels().iter().any(|p| p.alpha() > 128));
+    }
     #[test]
     fn shell_roundtrip_and_return_to_same_shelf() {
         unsafe {

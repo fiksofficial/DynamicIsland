@@ -1,4 +1,3 @@
-use crate::config::Monitor;
 use std::{ffi::c_void, mem::size_of, ptr::null_mut};
 use tiny_skia::Pixmap;
 use windows::{
@@ -83,7 +82,7 @@ impl Drop for Dib {
 #[derive(Default)]
 pub struct Surface(Option<Dib>);
 impl Surface {
-    pub fn draw(&mut self, hwnd: HWND, x: i32, y: i32, img: &Pixmap) -> Result<()> {
+    pub fn draw(&mut self, hwnd: HWND, x: i32, y: i32, img: &Pixmap, opacity: u8) -> Result<()> {
         let w = img.width() as i32;
         let h = img.height() as i32;
         if self
@@ -108,7 +107,7 @@ impl Surface {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: 255,
+            SourceConstantAlpha: opacity,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         unsafe {
@@ -139,14 +138,6 @@ pub fn desktop() -> RECT {
             right: left + GetSystemMetrics(SM_CXVIRTUALSCREEN),
             bottom: top + GetSystemMetrics(SM_CYVIRTUALSCREEN),
         }
-    }
-}
-pub fn bounds(m: &Monitor) -> RECT {
-    RECT {
-        left: m.left,
-        top: m.top,
-        right: m.left + m.width,
-        bottom: m.top + m.height,
     }
 }
 pub fn screenshot(r: RECT) -> Result<image::GrayImage> {

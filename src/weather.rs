@@ -1,4 +1,6 @@
 use serde_json::Value;
+mod query;
+pub use query::Query;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Place {
@@ -79,6 +81,20 @@ pub fn places(v: &Value) -> Vec<Place> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Issue {
+    NoLocation,
+    Unavailable,
+}
+
+pub(crate) fn temperature(value: i32) -> String {
+    match value.cmp(&0) {
+        std::cmp::Ordering::Greater => format!("+{value}°"),
+        std::cmp::Ordering::Less => format!("−{}°", value.unsigned_abs()),
+        std::cmp::Ordering::Equal => "0°".into(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sky {
     Clear,
     Cloudy,
@@ -155,7 +171,7 @@ impl Forecast {
             &c["weather_code"],
             &c["is_day"],
         )?;
-        let hours = (1..=5)
+        let hours = (1..h["time"].as_array()?.len().min(6))
             .map(|i: usize| {
                 hour(
                     &h["time"][i],
@@ -197,5 +213,20 @@ mod tests {
             (-3, 5, 0, Sky::Storm)
         );
         assert!(Forecast::parse(&json!({})).is_none());
+        let mut short = data;
+        short["hourly"]["time"] = json!(["T22", "T23", "T00"]);
+        let report = Forecast::parse(&short).unwrap();
+        assert_eq!(temperature(report.now.degrees), "−3°");
+        assert_eq!(
+            report
+                .hours
+                .iter()
+                .map(|h| (h.at, temperature(h.degrees)))
+                .collect::<Vec<_>>(),
+            [(23, "−1°".into()), (0, "0°".into())]
+        );
+        assert_eq!(temperature(2), "+2°");
+        short["hourly"]["is_day"] = json!([0]);
+        assert!(Forecast::parse(&short).is_none());
     }
 }

@@ -142,6 +142,7 @@ pub struct Monitor {
     pub width: i32,
     pub height: i32,
     pub dpi: u32,
+    pub work_area: (i32, i32, i32, i32),
 }
 
 pub fn choose_monitor(displays: &[Monitor], pref: &str, active: &str, last: &str) -> usize {

@@ -5,6 +5,8 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
 };
+use unicode_linebreak::{BreakOpportunity, linebreaks};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub const WHITE: u32 = 0xffffff;
 pub const SECOND: u32 = 0xb8b8bf;
@@ -15,7 +17,7 @@ pub const RED: u32 = 0xff453a;
 pub const GREEN: u32 = 0x30d158;
 pub const ORANGE: u32 = 0xff9f0a;
 pub const BLUE: u32 = 0x64d2ff;
-pub const VIOLET: u32 = 0xb59aff;
+pub const VIOLET: u32 = 0x7d7aff;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -45,7 +47,7 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     };
     channel(0) | channel(8) | channel(16)
 }
-fn rgba(c: u32, alpha: f32) -> Color {
+pub(super) fn rgba(c: u32, alpha: f32) -> Color {
     Color::from_rgba8(
         (c >> 16) as u8,
         (c >> 8) as u8,
@@ -98,6 +100,63 @@ impl Fonts {
     }
     pub(super) fn glyph_width(&mut self, ch: char, size: f32) -> f32 {
         self.glyph(Face::Bold, ch, size).advance
+    }
+    pub(super) fn measure(&mut self, text: &str, size: f32, face: Face, scale: f32) -> f32 {
+        text.chars()
+            .map(|c| self.glyph(face, c, size * scale).advance)
+            .sum::<f32>()
+            / scale
+    }
+    pub(super) fn wrap(
+        &mut self,
+        text: &str,
+        size: f32,
+        face: Face,
+        scale: f32,
+        width: f32,
+    ) -> Vec<String> {
+        let mut rows = vec![];
+        let mut start = 0;
+        let mut prev = 0;
+        let mut used = 0.;
+        for (end, kind) in linebreaks(text) {
+            // Spaces count between runs, never against the right edge of a row.
+            let run = &text[prev..end];
+            let word = run.trim_end();
+            let w = self.measure(word, size, face, scale);
+            if start < prev && used + w > width {
+                rows.push(text[start..prev].trim_end().to_owned());
+                start = prev;
+                used = 0.;
+            }
+            if word.is_empty() && start == prev {
+                start = end;
+            } else if w > width {
+                // Only break inside an unbreakable run if it cannot fit by itself.
+                for (i, cluster) in word.grapheme_indices(true) {
+                    let advance = self.measure(cluster, size, face, scale);
+                    if used + advance > width && start < prev + i {
+                        rows.push(text[start..prev + i].to_owned());
+                        start = prev + i;
+                        used = 0.;
+                    }
+                    used += advance;
+                }
+            } else {
+                used += w;
+            }
+            if kind == BreakOpportunity::Mandatory {
+                if start < end {
+                    rows.push(text[start..end].trim_end().to_owned());
+                }
+                start = end;
+                used = 0.;
+            } else if start < end {
+                used += self.measure(&run[word.len()..], size, face, scale);
+            }
+            prev = end;
+        }
+        rows
     }
     fn glyph(&mut self, face: Face, c: char, px: f32) -> Arc<Glyph> {
         let key = (face, c, (px * 4.).round().clamp(4., 1024.) as u16);
@@ -154,6 +213,31 @@ impl Fonts {
     }
 }
 
+#[cfg(all(test, windows))]
+#[test]
+fn wrapping_keeps_punctuation_and_graphemes_with_their_text() {
+    let mut fonts = Fonts::system().unwrap();
+    for (face, size) in [(Face::Regular, 12.5), (Face::Bold, 19.)] {
+        for scale in [1., 1.25, 1.5, 2.] {
+            let width = fonts.measure("активным окном", size, face, scale) + 0.1;
+            assert_eq!(
+                fonts.wrap("активным окном.", size, face, scale, width),
+                ["активным", "окном."]
+            );
+            assert_eq!(
+                fonts.wrap("активным окном  \r\nснова", size, face, scale, width),
+                ["активным окном", "снова"]
+            );
+            let cluster = "и\u{301}";
+            let width = fonts.measure(cluster, size, face, scale) - 0.1;
+            assert_eq!(
+                fonts.wrap(&cluster.repeat(3), size, face, scale, width),
+                [cluster; 3]
+            );
+        }
+    }
+}
+
 pub struct Canvas<'a> {
     pub pix: Pixmap,
     pub fonts: &'a mut Fonts,
@@ -161,7 +245,9 @@ pub struct Canvas<'a> {
     pub x: f32,
     pub y: f32,
     pub alpha: f32,
+    pub accent: u32,
     pub clip: Option<Rect>,
+    pub fade: (f32, f32),
 }
 impl<'a> Canvas<'a> {
     pub fn new(fonts: &'a mut Fonts, width: f32, height: f32, scale: f32) -> Self {
@@ -173,7 +259,9 @@ impl<'a> Canvas<'a> {
             x: 0.,
             y: 0.,
             alpha: 1.,
+            accent: WHITE,
             clip: None,
+            fade: (0., 0.),
         }
     }
     fn paint(&self, col: u32, alpha: f32) -> Paint<'static> {
@@ -181,7 +269,7 @@ impl<'a> Canvas<'a> {
         p.set_color(rgba(col, alpha * self.alpha));
         p
     }
-    fn transform(&self) -> Transform {
+    pub(super) fn transform(&self) -> Transform {
         Transform::from_row(
             self.scale,
             0.,
@@ -192,43 +280,75 @@ impl<'a> Canvas<'a> {
         )
     }
     pub fn rounded(&mut self, b: Rect, r: f32, col: u32, a: f32) {
-        self.fill_rounded(b, r, col, a, tiny_skia::BlendMode::SourceOver);
-    }
-    /// Punch through the shadow and rim instead of stacking translucent layers.
-    pub fn glass(&mut self, b: Rect, r: f32, a: f32) {
-        self.fill_rounded(b, r, 0, a, tiny_skia::BlendMode::Source);
-    }
-    fn fill_rounded(&mut self, b: Rect, r: f32, col: u32, a: f32, blend: tiny_skia::BlendMode) {
         if b.w <= 0. || b.h <= 0. || a <= 0. {
             return;
         }
-        let r = r.min(b.w * 0.5).min(b.h * 0.5).max(0.);
-        let (l, t, right, bottom) = (b.x, b.y, b.x + b.w, b.y + b.h);
-        let inset = r * if r > 25. { 0.36 } else { 0.448 };
-        let mut p = PathBuilder::new();
-        p.move_to(l + r, t);
-        p.line_to(right - r, t);
-        p.cubic_to(right - inset, t, right, t + inset, right, t + r);
-        p.line_to(right, bottom - r);
-        p.cubic_to(
-            right,
-            bottom - inset,
-            right - inset,
-            bottom,
-            right - r,
-            bottom,
+        let mut path = PathBuilder::new();
+        Self::outline(&mut path, b, r);
+        self.path(path, col, a, 0.);
+    }
+    pub(super) fn pill(
+        &mut self,
+        body: Rect,
+        radius: f32,
+        bubble: Option<Rect>,
+        alpha: f32,
+        rim: u32,
+        opacity: f32,
+        ringing: bool,
+    ) {
+        let contour = |inset: f32| {
+            let shrink =
+                |b: Rect| rect(b.x + inset, b.y + inset, b.w - 2. * inset, b.h - 2. * inset);
+            let b = shrink(body);
+            let r = radius - inset;
+            let mut p = PathBuilder::new();
+            Self::outline(&mut p, b, r);
+            if let Some(side) = bubble.map(shrink).filter(|s| s.w > 0. && s.h > 0.) {
+                Self::outline(&mut p, side, side.h * 0.5);
+                super::bubble::neck(&mut p, b, r, side, inset);
+            }
+            p.finish().unwrap()
+        };
+        let outer = contour(0.);
+        let transform = self.transform();
+        let mut ink = self.paint(0, alpha);
+        // Replace the shadow inside the silhouette rather than darkening the glass twice.
+        ink.blend_mode = tiny_skia::BlendMode::Source;
+        self.pix
+            .fill_path(&outer, &ink, FillRule::Winding, transform, None);
+        self.pix.fill_path(
+            &outer,
+            &self.paint(rim, opacity),
+            FillRule::Winding,
+            transform,
+            None,
         );
-        p.line_to(l + r, bottom);
-        p.cubic_to(l + inset, bottom, l, bottom - inset, l, bottom - r);
-        p.line_to(l, t + r);
-        p.cubic_to(l, t + inset, l + inset, t, l + r, t);
-        p.close();
-        if let Some(path) = p.finish() {
-            let mut paint = self.paint(col, a);
-            paint.blend_mode = blend;
-            self.pix
-                .fill_path(&path, &paint, FillRule::Winding, self.transform(), None);
+        self.pix.fill_path(
+            &contour(if ringing { 1.6 } else { 1. }),
+            &ink,
+            FillRule::Winding,
+            transform,
+            None,
+        );
+        if ringing {
+            for reach in [2., 3., 4.] {
+                let stroke = Stroke {
+                    width: 2. * reach,
+                    ..Stroke::default()
+                };
+                self.pix.stroke_path(
+                    &outer,
+                    &self.paint(rim, opacity * 0.14),
+                    &stroke,
+                    transform,
+                    None,
+                );
+            }
         }
+    }
+    pub(super) fn outline(p: &mut PathBuilder, b: Rect, r: f32) {
+        super::shape::Corner::new(b, r).trace(p, b);
     }
     pub fn dot(&mut self, x: f32, y: f32, r: f32, c: u32, a: f32) {
         if r <= 0. || a <= 0. {
@@ -299,10 +419,7 @@ impl<'a> Canvas<'a> {
         self.path(path, col, a, w);
     }
     pub fn measure(&mut self, s: &str, size: f32, face: Face) -> f32 {
-        s.chars()
-            .map(|c| self.fonts.glyph(face, c, size * self.scale).advance)
-            .sum::<f32>()
-            / self.scale
+        self.fonts.measure(s, size, face, self.scale)
     }
     fn blend(d: &mut [u8], r: u8, g: u8, b: u8, a: u8) {
         let inv = 255 - u16::from(a);
@@ -328,21 +445,58 @@ impl<'a> Canvas<'a> {
             (0, 0, w, h)
         };
         let alpha = (a * self.alpha).clamp(0., 1.);
+        let fade_x = self.fade.0 * self.scale;
+        let fade_y = self.fade.1 * self.scale;
+        let fade = |d: i32, span: f32| {
+            if span > 0. {
+                ((d as f32 + 0.5) / span).min(1.)
+            } else {
+                1.
+            }
+        };
         let dst = self.pix.data_mut();
         for (j, row) in g.mask.chunks_exact(g.w).enumerate() {
             let yy = y + j as i32;
             if yy < t || yy >= b {
                 continue;
             }
+            let line_alpha = alpha * fade((yy - t).min(b - 1 - yy), fade_y);
             for (i, &mask) in row.iter().enumerate() {
                 let xx = x + i as i32;
                 if mask == 0 || xx < l || xx >= r {
                     continue;
                 }
-                let a = (f32::from(mask) * alpha).round() as u8;
+                let a = (f32::from(mask) * line_alpha * fade((xx - l).min(r - 1 - xx), fade_x))
+                    .round() as u8;
                 let mul = |shift: u32| (((c >> shift & 255) * u32::from(a) + 127) / 255) as u8;
                 let off = ((yy * w + xx) * 4) as usize;
                 Self::blend(&mut dst[off..off + 4], mul(16), mul(8), mul(0), a);
+            }
+        }
+    }
+    pub(super) fn digit(
+        &mut self,
+        x: f32,
+        y: f32,
+        ch: char,
+        size: f32,
+        color: u32,
+        opacity: f32,
+        blur: f32,
+    ) {
+        let glyph = self.fonts.glyph(Face::Bold, ch, size * self.scale);
+        if blur * self.scale < 0.6 {
+            self.paint_glyph(&glyph, x, y, color, opacity);
+        } else {
+            // Short vertical exposure along the roll, without allocating a layer per cell.
+            for (offset, weight) in [
+                (-0.5, 0.08),
+                (-0.25, 0.24),
+                (0., 0.52),
+                (0.25, 0.24),
+                (0.5, 0.08),
+            ] {
+                self.paint_glyph(&glyph, x, y + offset * blur, color, opacity * weight);
             }
         }
     }
@@ -357,6 +511,17 @@ impl<'a> Canvas<'a> {
         max: f32,
         align: f32,
     ) {
+        if let Some(ch) = s
+            .chars()
+            .next()
+            .filter(|ch| ch.len_utf8() == s.len() && !ch.is_control())
+        {
+            let g = self.fonts.glyph(face, ch, size * self.scale);
+            if g.advance <= max * self.scale + 0.05 {
+                self.paint_glyph(&g, x - align * g.advance / self.scale, y, c, 1.);
+                return;
+            }
+        }
         let mut glyphs = vec![];
         let mut width = 0.;
         let mut overflow = false;
@@ -412,53 +577,89 @@ impl<'a> Canvas<'a> {
             1.,
         );
     }
-    pub fn picture(
+    pub(super) fn gadget(&mut self, sheet: &Pixmap, b: Rect, turn: f32, rock: f32) {
+        use tiny_skia::{FilterQuality, Pattern, SpreadMode};
+        let frame = ((turn + 142.) / 2.).clamp(0., 80.);
+        let (w, h) = ((sheet.width() / 9) as f32, (sheet.height() / 9) as f32);
+        let ts = self
+            .transform()
+            .pre_rotate_at(rock, b.cx(), b.cy())
+            .pre_translate(b.x, b.y)
+            .pre_scale(b.w / w, b.h / h);
+        for (index, opacity) in [(frame as u32, 1.), (frame as u32 + 1, frame.fract())] {
+            if opacity <= 0. {
+                continue;
+            }
+            let (x, y) = ((index % 9) as f32 * w, (index / 9) as f32 * h);
+            let paint = Paint {
+                shader: Pattern::new(
+                    sheet.as_ref(),
+                    SpreadMode::Pad,
+                    FilterQuality::Bilinear,
+                    opacity * self.alpha,
+                    Transform::identity(),
+                ),
+                ..Default::default()
+            };
+            if let Some(region) = tiny_skia::Rect::from_xywh(x, y, w, h) {
+                self.pix
+                    .fill_rect(region, &paint, ts.pre_translate(-x, -y), None);
+            }
+        }
+    }
+    pub fn picture(&mut self, img: &Pixmap, b: Rect, radius: f32, alpha: f32) {
+        self.picture_region(img, b, radius, alpha, 0., 1.);
+    }
+    // A cover change scrolls a two-cell image under one fixed clip. Snap the
+    // destination, not the source offset: subpixel movement must remain smooth.
+    pub(super) fn picture_region(
         &mut self,
         img: &Pixmap,
         b: Rect,
         radius: f32,
-        frame: Option<usize>,
         alpha: f32,
+        offset: f32,
+        cells: f32,
     ) {
-        let s = self.scale;
-        let x = ((b.x + self.x) * s).round() as i32;
-        let y = ((b.y + self.y) * s).round() as i32;
-        let (w, h) = ((b.w * s).round() as i32, (b.h * s).round() as i32);
-        let (dw, dh) = (self.pix.width() as i32, self.pix.height() as i32);
-        let iw = img.width() as usize;
-        let ih = img.height() as usize;
-        let (sx, sy, sw, sh) = if let Some(i) = frame {
-            (i % 9 * (iw / 9), i / 9 * (ih / 9), iw / 9, ih / 9)
-        } else {
-            (0, 0, iw, ih)
-        };
-        let r = radius * s;
-        let data = img.data();
-        let dst = self.pix.data_mut();
-        for j in 0.max(-y)..h.min(dh - y) {
-            for i in 0.max(-x)..w.min(dw - x) {
-                let dx = (r - i.min(w - 1 - i) as f32 - 0.5).max(0.);
-                let dy = (r - j.min(h - 1 - j) as f32 - 0.5).max(0.);
-                let opacity =
-                    ((r + 0.5 - dx.hypot(dy)).clamp(0., 1.)).max(if r == 0. { 1. } else { 0. })
-                        * self.alpha
-                        * alpha;
-                if opacity <= 0. {
-                    continue;
-                }
-                let u = (sx + (i as usize * sw + sw / 2) / w as usize).min(iw - 1);
-                let v = (sy + (j as usize * sh + sh / 2) / h as usize).min(ih - 1);
-                let so = 4 * (v * iw + u);
-                let offset = (((y + j) * dw + x + i) * 4) as usize;
-                let channel = |n: usize| (data[so + n] as f32 * opacity).round() as u8;
-                Self::blend(
-                    &mut dst[offset..offset + 4],
-                    channel(0),
-                    channel(1),
-                    channel(2),
-                    channel(3),
-                );
-            }
+        use tiny_skia::{FilterQuality, Pattern, SpreadMode};
+        if alpha * self.alpha <= 0. {
+            return;
         }
+        let b = rect(
+            ((b.x + self.x) * self.scale).round(),
+            ((b.y + self.y) * self.scale).round(),
+            (b.w * self.scale).round(),
+            (b.h * self.scale).round(),
+        );
+        if b.w < 1. || b.h < 1. {
+            return;
+        }
+        let transform = Transform::from_row(
+            b.w * cells / img.width() as f32,
+            0.,
+            0.,
+            b.h / img.height() as f32,
+            b.x - b.w * offset,
+            b.y,
+        );
+        let paint = Paint {
+            shader: Pattern::new(
+                img.as_ref(),
+                SpreadMode::Pad,
+                FilterQuality::Bilinear,
+                alpha * self.alpha,
+                transform,
+            ),
+            ..Default::default()
+        };
+        let mut path = PathBuilder::new();
+        Self::outline(&mut path, b, radius * self.scale);
+        self.pix.fill_path(
+            &path.finish().unwrap(),
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
     }
 }

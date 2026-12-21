@@ -5,6 +5,7 @@ pub mod config;
 pub mod lyrics;
 pub mod motion;
 pub mod obs;
+pub mod palette;
 pub mod spectrum;
 pub mod ui;
 pub mod update;

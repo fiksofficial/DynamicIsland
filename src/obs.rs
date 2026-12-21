@@ -31,6 +31,15 @@ pub struct Status {
     pub bytes: u64,
     pub file: Option<PathBuf>,
 }
+impl Status {
+    pub(crate) fn elapsed(&self, since: f64) -> f64 {
+        if self.recording && !self.paused {
+            self.seconds + since.max(0.)
+        } else {
+            self.seconds
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
@@ -52,7 +61,7 @@ impl Command {
 
 pub enum Event {
     Changed(Status),
-    Saved(PathBuf),
+    Saved { path: PathBuf, seconds: f64 },
     Error(String),
 }
 
@@ -215,6 +224,8 @@ fn session(
     let mut last_response = last;
     let mut stamped = last;
     let mut queried_directory = false;
+    // An inactive status reply may arrive between STOPPING and STOPPED.
+    let mut stopped_at = None;
     loop {
         if status.link == Link::Ready {
             while let Ok(command) = rx.try_recv() {
@@ -224,10 +235,9 @@ fn session(
                 request(&mut ws, command.name(), &mut id)?;
                 if matches!(command, Command::Start | Command::Stop) {
                     status.busy = true;
-                    if status.recording && !status.paused {
-                        status.seconds += stamped.elapsed().as_secs_f64();
-                    }
-                    stamped = Instant::now();
+                    let now = Instant::now();
+                    status.seconds = status.elapsed((now - stamped).as_secs_f64());
+                    stamped = now;
                     tx.send(Event::Changed(status.clone()))?;
                 }
             }
@@ -258,6 +268,8 @@ fn session(
         };
         let message: Value = serde_json::from_str(&msg)?;
         let d = &message["d"];
+        let now = Instant::now();
+        let before = status.elapsed((now - stamped).as_secs_f64());
         let previous = status.clone();
         let mut saved = None;
         let mut reported = false;
@@ -312,17 +324,26 @@ fn session(
             }
             _ => {}
         }
-        if status != previous {
-            // Scene, pause and file events carry no time. Preserve the elapsed part
-            // of the second between two GetRecordStatus replies.
-            if !reported && status.recording && previous.recording && !previous.paused {
-                status.seconds += stamped.elapsed().as_secs_f64();
+        if status.recording {
+            stopped_at = None;
+        } else if previous.recording {
+            stopped_at = Some(before);
+            queried_directory = false;
+        }
+        if status != previous || (reported && status.recording && !status.paused) {
+            // A scene, pause or file event must not discard the fractional second
+            // since the last poll. A resumed recording starts from the frozen time.
+            if !reported && status.recording && previous.recording {
+                status.seconds = before;
             }
-            stamped = Instant::now();
+            stamped = now;
             tx.send(Event::Changed(status.clone()))?;
         }
-        if let Some(p) = saved {
-            tx.send(Event::Saved(p))?;
+        if let Some(path) = saved {
+            tx.send(Event::Saved {
+                path,
+                seconds: stopped_at.take().unwrap_or(before),
+            })?;
         }
     }
     Ok(Link::Closed)
@@ -483,7 +504,18 @@ mod tests {
                     break;
                 }
             }
-            for name in ["STARTED", "PAUSED", "RESUMED", "STOPPED"] {
+            for name in [
+                "STARTED", "PAUSED", "RESUMED", "PAUSED", "STOPPING", "STOPPED",
+            ] {
+                if name == "STOPPING" || name == "STOPPED" {
+                    let active = name == "STOPPING";
+                    send(
+                        &mut ws,
+                        json!({"op":7,"d":{"requestType":"GetRecordStatus",
+                        "requestStatus":{"result":true},"responseData":{"outputActive":active,
+                        "outputPaused":active,"outputDuration":if active { 3705250 } else { 0 },"outputBytes":1024}}}),
+                    );
+                }
                 send(
                     &mut ws,
                     json!({"op":5,"d":{"eventType":"RecordStateChanged","eventData":{
@@ -500,7 +532,7 @@ mod tests {
         for event in received.try_iter() {
             match event {
                 Event::Changed(s) => statuses.push(s),
-                Event::Saved(p) => files.push(p),
+                Event::Saved { path, seconds } => files.push((path, seconds)),
                 Event::Error(e) => panic!("{e}"),
             }
         }
@@ -511,7 +543,7 @@ mod tests {
         );
         let final_state = statuses.last().unwrap();
         assert!(!final_state.recording && !final_state.busy && final_state.file.is_none());
-        assert_eq!(files, vec![PathBuf::from("clip.mkv")]);
+        assert_eq!(files, vec![(PathBuf::from("clip.mkv"), 3705.25)]);
     }
 
     #[cfg(windows)]

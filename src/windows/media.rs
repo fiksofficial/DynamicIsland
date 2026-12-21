@@ -4,12 +4,15 @@ use crate::app::{Media, Transport};
 use std::{
     sync::{
         Arc,
-        mpsc::{Receiver, RecvTimeoutError, Sender},
+        atomic::{AtomicU8, Ordering},
+        mpsc::{self, Receiver, Sender, TryRecvError},
     },
+    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tiny_skia::Pixmap;
 use windows::{
+    Foundation::TypedEventHandler,
     Media::Control::{
         GlobalSystemMediaTransportControlsSession as Session,
         GlobalSystemMediaTransportControlsSessionManager as Manager,
@@ -24,9 +27,9 @@ use windows::{
             Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
             Variant::VARIANT,
         },
-        UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::{Accessibility::*, WindowsAndMessaging::*},
     },
-    core::Result,
+    core::{Result, RuntimeType},
 };
 
 fn source(session: &Session) -> String {
@@ -43,34 +46,41 @@ fn active(session: &Session) -> bool {
         == Some(Playback::Playing)
 }
 
-fn selection(manager: &Manager, pin: &mut Option<Session>, step: i32) -> Option<Session> {
+fn selection(
+    manager: &Manager,
+    current: Option<&Session>,
+    previous: Option<&Session>,
+    pin: &mut Option<Session>,
+    step: i32,
+) -> Option<Session> {
     let sessions = manager.GetSessions().ok()?;
     let list: Vec<_> = sessions.into_iter().collect();
     if list.is_empty() {
         *pin = None;
         return None;
     }
-    let current = manager.GetCurrentSession().ok();
-    let pinned = pin.as_ref().and_then(|p| {
-        list.iter()
-            .position(|s| s == p)
-            .or_else(|| list.iter().position(|s| source(s) == source(p)))
-    });
-    let chosen = pinned
-        .or_else(|| {
-            current
-                .as_ref()
-                .filter(|s| active(s))
-                .and_then(|s| list.iter().position(|v| v == s))
+    let locate = |p: &Session| {
+        list.iter().position(|s| s == p).or_else(|| {
+            let id = source(p);
+            list.iter().position(|s| !id.is_empty() && source(s) == id)
         })
-        .or_else(|| list.iter().position(active))
-        .or_else(|| {
-            current
-                .as_ref()
-                .and_then(|s| list.iter().position(|v| v == s))
-        })
-        .unwrap_or(0);
-    let selected = list[(chosen as i32 + step).rem_euclid(list.len() as i32) as usize].clone();
+    };
+    let pinned = pin.as_ref().and_then(locate);
+    let chosen = if step != 0 && list.len() > 1 {
+        // Cycle from the session shown to the user, even if Windows has already
+        // nominated a different default. A disappeared source starts at the edge.
+        previous.and_then(locate).map_or_else(
+            || if step > 0 { 0 } else { list.len() - 1 },
+            |i| (i as i32 + step).rem_euclid(list.len() as i32) as usize,
+        )
+    } else {
+        pinned
+            .or_else(|| current.filter(|s| active(s)).and_then(locate))
+            .or_else(|| list.iter().position(active))
+            .or_else(|| current.and_then(locate))
+            .unwrap_or(0)
+    };
+    let selected = list[chosen].clone();
     if (step != 0 && list.len() > 1) || pinned.is_some() {
         *pin = Some(selected.clone());
     } else {
@@ -120,7 +130,6 @@ pub fn decode_art(buf: &[u8]) -> Option<(Arc<Pixmap>, u32)> {
         .resize_exact(160, 160, image::imageops::FilterType::Triangle)
         .to_rgba8();
     let mut out = Pixmap::new(160, 160)?;
-    let mut palette = [[0u32; 4]; 512];
     for (dest, pixel) in out
         .data_mut()
         .as_chunks_mut::<4>()
@@ -131,34 +140,10 @@ pub fn decode_art(buf: &[u8]) -> Option<(Arc<Pixmap>, u32)> {
         let [r, g, b, a] = pixel.0;
         let premul = |v: u8| ((u16::from(v) * u16::from(a) + 127) / 255) as u8;
         dest.copy_from_slice(&[premul(r), premul(g), premul(b), a]);
-        if a < 160 {
-            continue;
-        }
-        let bin = ((r as usize >> 5) << 6) | ((g as usize >> 5) << 3) | (b as usize >> 5);
-        for (dst, v) in palette[bin].iter_mut().zip([r, g, b, 1]) {
-            *dst += u32::from(v);
-        }
     }
-    let mut best = 0.;
-    let mut color = 0x64d2ff;
-    for [r, g, b, n] in palette {
-        if n == 0 {
-            continue;
-        }
-        let (r, g, b) = (r / n, g / n, b / n);
-        let hi = r.max(g).max(b);
-        let lo = r.min(g).min(b);
-        if hi < 55 || hi - lo < 20 {
-            continue;
-        }
-        let score = (n as f32).sqrt() * (hi - lo) as f32 * (hi as f32 / 255.);
-        if score > best {
-            best = score;
-            let tint = |v: u32| (v + (215u32.saturating_sub(hi))).min(255);
-            color = (tint(r) << 16) | (tint(g) << 8) | tint(b);
-        }
-    }
-    Some((Arc::new(out), color))
+    let out = Arc::new(out);
+    let color = crate::palette::colors(0, Some(&out))[0];
+    Some((out, color))
 }
 
 fn seek_fraction(cmd: Transport, duration: f64) -> Option<f64> {
@@ -191,8 +176,8 @@ fn transport(
             if !media.seekable {
                 return false;
             }
-            if let Some(bar) = bar {
-                return bar.seek(fraction);
+            if media.live_without_timeline {
+                return bar.as_ref().is_some_and(|bar| bar.seek(fraction));
             }
             let start = session
                 .GetTimelineProperties()
@@ -206,17 +191,109 @@ fn transport(
     };
     result.and_then(|op| op.join()).unwrap_or(false)
 }
-fn media_key(cmd: Transport) {
-    let key = match cmd {
-        Transport::Toggle => VK_MEDIA_PLAY_PAUSE,
-        Transport::Skip(n) if n > 0 => VK_MEDIA_NEXT_TRACK,
-        Transport::Skip(_) => VK_MEDIA_PREV_TRACK,
-        _ => return,
-    };
-    unsafe {
-        keybd_event(key.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
-        keybd_event(key.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+// WinRT callbacks may arrive on arbitrary threads. Coalesce them without borrowing
+// the worker’s COM objects or queuing timeline snapshots behind transport commands.
+const SOURCE: u8 = 1;
+const METADATA: u8 = 2;
+const PLAYBACK: u8 = 4;
+const CURRENT: u8 = 8;
+struct Wake {
+    pending: AtomicU8,
+    owner: thread::Thread,
+}
+impl Wake {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pending: AtomicU8::new(0),
+            owner: thread::current(),
+        })
     }
+    fn handler<S: RuntimeType + 'static, T: RuntimeType + 'static>(
+        self: &Arc<Self>,
+        flag: u8,
+    ) -> TypedEventHandler<S, T> {
+        let wake = self.clone();
+        TypedEventHandler::new(move |_, _| {
+            if wake.pending.fetch_or(flag, Ordering::Release) == 0 {
+                wake.owner.unpark();
+            }
+            Ok(())
+        })
+    }
+}
+struct Sessions {
+    manager: Manager,
+    current: Option<i64>,
+    list: Option<i64>,
+}
+impl Sessions {
+    fn open(wake: &Arc<Wake>) -> Result<Self> {
+        let manager = Manager::RequestAsync()?.join()?;
+        let current = manager.CurrentSessionChanged(&wake.handler(CURRENT)).ok();
+        let list = manager.SessionsChanged(&wake.handler(SOURCE)).ok();
+        Ok(Self {
+            manager,
+            current,
+            list,
+        })
+    }
+}
+impl Drop for Sessions {
+    fn drop(&mut self) {
+        if let Some(id) = self.current {
+            let _ = self.manager.RemoveCurrentSessionChanged(id);
+        }
+        if let Some(id) = self.list {
+            let _ = self.manager.RemoveSessionsChanged(id);
+        }
+    }
+}
+struct Selected {
+    session: Session,
+    metadata: Option<i64>,
+    playback: Option<i64>,
+    timeline: Option<i64>,
+}
+impl Selected {
+    fn new(session: Session, wake: &Arc<Wake>) -> Self {
+        let metadata = session.MediaPropertiesChanged(&wake.handler(METADATA)).ok();
+        let playback = session.PlaybackInfoChanged(&wake.handler(PLAYBACK)).ok();
+        let timeline = session
+            .TimelinePropertiesChanged(&wake.handler(PLAYBACK))
+            .ok();
+        Self {
+            session,
+            metadata,
+            playback,
+            timeline,
+        }
+    }
+}
+impl Drop for Selected {
+    fn drop(&mut self) {
+        if let Some(id) = self.metadata {
+            let _ = self.session.RemoveMediaPropertiesChanged(id);
+        }
+        if let Some(id) = self.playback {
+            let _ = self.session.RemovePlaybackInfoChanged(id);
+        }
+        if let Some(id) = self.timeline {
+            let _ = self.session.RemoveTimelinePropertiesChanged(id);
+        }
+    }
+}
+
+pub(super) fn probe() -> Result<(u32, bool, Option<bool>)> {
+    let wake = Wake::new();
+    let sessions = Sessions::open(&wake)?;
+    let count = sessions.manager.GetSessions()?.Size()?;
+    let subscribed = sessions.current.is_some() && sessions.list.is_some();
+    let current = sessions.manager.GetCurrentSession().ok();
+    let events = selection(&sessions.manager, current.as_ref(), None, &mut None, 0).map(|s| {
+        let selected = Selected::new(s, &wake);
+        selected.metadata.is_some() && selected.playback.is_some() && selected.timeline.is_some()
+    });
+    Ok((count, subscribed, events))
 }
 
 #[derive(Default)]
@@ -224,6 +301,7 @@ struct Progress {
     timeline: Option<(i64, i64)>,
     bar_percent: Option<u8>,
     bar_seconds: Option<u32>,
+    bar_misses: u8,
     duration: f64,
 }
 
@@ -272,6 +350,7 @@ impl Progress {
         previous: &Media,
         next: &mut Media,
     ) {
+        self.bar_misses = 0;
         let fresh = seconds.is_some() && seconds != self.bar_seconds;
         next.position = if fresh {
             seconds.unwrap_or_default() as f64
@@ -283,28 +362,96 @@ impl Progress {
         }
         // A rounded percent near the start is too coarse. Derive a length only from
         // a single in-play boundary crossing, never from a seek or a stale read.
-        if let Some(p) = percent {
-            if next.playing && p >= 10 && self.bar_percent == Some(p - 1) && next.position > 0. {
-                let length = next.position * 100. / (f64::from(p) - 0.5);
-                if (length - self.duration).abs() > 50. / f64::from(p) {
-                    self.duration = length.round();
-                }
+        if let Some(p) = percent
+            && next.playing
+            && p >= 10
+            && self.bar_percent == Some(p - 1)
+            && next.position > 0.
+        {
+            let length = next.position * 100. / (f64::from(p) - 0.5);
+            if self.duration == 0. || (length - self.duration).abs() > 50. / f64::from(p) {
+                self.duration = length.round_ties_even();
             }
-            self.bar_percent = Some(p);
         }
+        self.bar_percent = percent;
+        next.bar_percent = percent;
         next.duration = self.duration;
         next.seekable = true;
+    }
+
+    // UI Automation replaces the slider during layout. Don't flash the source name or
+    // reset the measured song length on a transient miss, or carry it to another track.
+    fn retain_bar(&mut self, previous: &Media, next: &mut Media) -> bool {
+        if !previous.live_without_timeline
+            || !previous.seekable
+            || previous.source != next.source
+            || !next.title.is_empty()
+                && (next.title != previous.title || next.artist != previous.artist)
+        {
+            return false;
+        }
+        self.bar_misses += 1;
+        if self.bar_misses >= 3 {
+            *self = Self::default();
+            return false;
+        }
+        if next.title.is_empty() {
+            next.title.clone_from(&previous.title);
+            next.artist.clone_from(&previous.artist);
+        }
+        next.position = advance(previous, next.stamp);
+        next.duration = self.duration;
+        next.bar_percent = self.bar_percent;
+        next.seekable = true;
+        true
+    }
+}
+
+#[derive(Default)]
+struct Metadata {
+    title: String,
+    artist: String,
+    refresh_at: f64,
+}
+
+#[derive(Default)]
+struct Probe {
+    bar: Option<PlayerBar>,
+    retry_at: f64,
+    delay: f64,
+}
+impl Probe {
+    fn read(&mut self, source: &str, now: f64) -> Option<(String, Option<u32>, Option<u8>)> {
+        if self.bar.is_none() {
+            if now < self.retry_at {
+                return None;
+            }
+            self.bar = PlayerBar::find(source);
+            if self.bar.is_none() {
+                self.delay = (self.delay * 2.).clamp(2., 30.);
+                self.retry_at = now + self.delay;
+                return None;
+            }
+            self.delay = 0.;
+        }
+        let reading = self.bar.as_ref()?.read();
+        if reading.is_none() {
+            self.bar = None;
+        }
+        reading
     }
 }
 
 fn snapshot(
-    session: &Session,
+    selected: &Selected,
     previous: &Media,
     now: f64,
-    bar: &mut Option<PlayerBar>,
-    retry: &mut f64,
+    probe: &mut Probe,
     progress: &mut Progress,
+    metadata: &mut Metadata,
+    refresh: bool,
 ) -> Result<Media> {
+    let session = &selected.session;
     let info = session.GetPlaybackInfo()?;
     let status = info.PlaybackStatus()?;
     let playing = status == Playback::Playing;
@@ -314,14 +461,39 @@ fn snapshot(
         .ok()
         .filter(|v| v.is_finite() && *v > 0.)
         .unwrap_or(1.);
-    let p = session.TryGetMediaPropertiesAsync()?.join()?;
-    let title = p.Title().unwrap_or_default().to_string_lossy();
-    let artist = p.Artist().unwrap_or_default().to_string_lossy();
     let source = source(session);
-    let source_name = system::player_name(&source);
+    let source_name = if previous.source == source {
+        previous.source_name.clone()
+    } else {
+        system::player_name(&source)
+    };
+    // Keep native tags separate from UI Automation's temporary caption. A late
+    // title, or a new caption on a tagless player, must replace the old one.
+    let refresh = refresh || now >= metadata.refresh_at;
+    let properties = if refresh {
+        let properties = session
+            .TryGetMediaPropertiesAsync()
+            .and_then(|p| p.join())
+            .ok();
+        if let Some(p) = &properties {
+            metadata.title = p.Title().unwrap_or_default().to_string_lossy();
+            metadata.artist = p.Artist().unwrap_or_default().to_string_lossy();
+        }
+        metadata.refresh_at = now
+            + if properties.is_none() || selected.metadata.is_none() {
+                1.
+            } else if previous.cover.is_none() {
+                3.
+            } else {
+                15.
+            };
+        properties
+    } else {
+        None
+    };
     let mut next = Media {
-        title,
-        artist,
+        title: metadata.title.clone(),
+        artist: metadata.artist.clone(),
         source,
         source_name,
         playing,
@@ -342,46 +514,42 @@ fn snapshot(
                 .and_then(|c| c.IsPlaybackPositionEnabled())
                 .unwrap_or(true);
     }
-    if next.source != previous.source {
-        *bar = None;
-        *retry = 0.;
+    if next.source != previous.source || !previous.available() {
+        *probe = Probe::default();
+        *progress = Progress::default();
+    } else if next.playing != previous.playing {
+        probe.retry_at = 0.;
+        probe.delay = 0.;
     }
-    let mut reading = None;
-    if next.duration < 1.
+    // WinRT file times before 2000 are unset, not a short live stream at position zero.
+    next.live_without_timeline = next.duration == 0.
+        && updated < 125_911_584_000_000_000
         && (playing || status == Playback::Paused)
         && (next.source.to_ascii_lowercase().contains("gram")
-            || next.source_name.to_ascii_lowercase().contains("gram"))
-    {
-        if bar.is_none() && now >= *retry {
-            *bar = PlayerBar::find(&next.source);
-            *retry = now + 3.;
-        }
-        if let Some(b) = bar.as_mut() {
-            if let Some((caption, seconds, percent)) = b.read() {
-                if next.title.is_empty() {
-                    if let Some((by, name)) = caption.split_once(" – ") {
-                        next.title = name.into();
-                        next.artist = by.into();
-                    } else {
-                        next.title = caption;
-                    }
+            || next.source_name.to_ascii_lowercase().contains("gram"));
+    let mut reading = None;
+    if next.live_without_timeline {
+        if let Some((caption, seconds, percent)) = probe.read(&next.source, now) {
+            if next.title.is_empty() {
+                if let Some((by, name)) = caption.split_once(" – ").filter(|(by, _)| !by.is_empty())
+                {
+                    next.title = name.into();
+                    next.artist = by.into();
+                } else {
+                    next.title = caption;
                 }
-                reading = Some((seconds, percent));
-            } else {
-                *bar = None;
             }
+            reading = Some((seconds, percent));
+        } else {
+            progress.retain_bar(previous, &mut next);
         }
     } else {
-        *bar = None;
+        *probe = Probe::default();
     }
     let same = next.title == previous.title
         && next.artist == previous.artist
         && next.source == previous.source;
-    let switched = if reading.is_some() {
-        progress.timeline.is_some()
-    } else {
-        progress.bar_seconds.is_some() || progress.bar_percent.is_some()
-    };
+    let switched = previous.live_without_timeline != next.live_without_timeline;
     if !same || switched {
         *progress = Progress::default();
     }
@@ -393,80 +561,210 @@ fn snapshot(
             if same && !switched { previous } else { &empty },
             &mut next,
         );
-    } else if next.duration > 0. || raw != 0 {
+    } else if !next.live_without_timeline && (next.duration > 0. || raw != 0) {
         next.position = progress.timeline(raw, updated, previous, &next);
     }
     next.position = position_in_track(next.position, next.duration);
-    (next.cover, next.color) =
-        if same && (previous.cover.is_some() || !(now as u64).is_multiple_of(10)) {
-            (previous.cover.clone(), previous.color)
-        } else {
-            read_cover(&p).map_or((None, 0), |(c, rgb)| (Some(c), rgb))
-        };
+    let art = properties.as_ref().and_then(read_cover);
+    if let Some((cover, color)) = art {
+        next.color = color;
+        next.cover = Some(
+            if let Some(old) = &previous.cover
+                && old.data() == cover.data()
+            {
+                old.clone()
+            } else {
+                cover
+            },
+        );
+    } else if same {
+        next.cover.clone_from(&previous.cover);
+        next.color = previous.color;
+    }
     Ok(next)
 }
 
-pub fn worker(start: Instant, rx: Receiver<Transport>, tx: Sender<Media>) {
+fn needs_update(last: &Media, next: &Media) -> bool {
+    next.playing != last.playing
+        || next.title != last.title
+        || next.artist != last.artist
+        || next.source != last.source
+        || next.rate != last.rate
+        || next.duration != last.duration
+        || next.seekable != last.seekable
+        || next.live_without_timeline != last.live_without_timeline
+        || next.bar_percent != last.bar_percent
+        || (last.at(next.stamp) - next.position).abs() > 0.02
+        || match (&last.cover, &next.cover) {
+            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+            (None, None) => false,
+            _ => true,
+        }
+}
+
+pub(super) struct Update {
+    pub track: Media,
+    pub switched: i32,
+}
+pub(super) struct Player {
+    commands: Sender<Transport>,
+    owner: thread::Thread,
+}
+impl Player {
+    pub(super) fn start(start: Instant) -> (Self, Receiver<Update>) {
+        let (commands, rx) = mpsc::channel();
+        let (tx, media) = mpsc::channel();
+        let worker = thread::spawn(move || worker(start, rx, tx));
+        (
+            Self {
+                commands,
+                owner: worker.thread().clone(),
+            },
+            media,
+        )
+    }
+    pub(super) fn send(&self, cmd: Transport) {
+        if self.commands.send(cmd).is_ok() {
+            self.owner.unpark();
+        }
+    }
+}
+
+fn worker(start: Instant, rx: Receiver<Transport>, tx: Sender<Update>) {
     let Ok(_apt) = super::Apartment::mta() else {
         return;
     };
-    let mut manager = None;
+    let wake = Wake::new();
+    let mut sessions = None;
     let mut pinned = None;
-    let mut session = None;
+    let mut selected: Option<Selected> = None;
     let mut state = Media::default();
-    let mut bar = None;
-    let mut retry = 0.;
+    let mut probe = Probe::default();
     let mut progress = Progress::default();
     let mut last_system = String::new();
-    let mut step = 0;
+    let mut metadata = Metadata::default();
+    let mut poll_at = Instant::now();
+    let mut select_at = poll_at;
+    let mut switch_at = f64::NEG_INFINITY;
     loop {
-        if manager.is_none() {
-            manager = Manager::RequestAsync().and_then(|r| r.join()).ok();
+        let pending = wake.pending.swap(0, Ordering::Acquire);
+        let mut step = 0;
+        let mut commanded = false;
+        loop {
+            match rx.try_recv() {
+                Ok(Transport::Switch(n)) => {
+                    if start.elapsed().as_secs_f64() - switch_at >= 0.25 {
+                        step = n;
+                        break;
+                    }
+                }
+                Ok(cmd) => {
+                    commanded = true;
+                    // Never send a global key to an unrelated app after the session closes.
+                    if let Some(s) = &selected
+                        && transport(&s.session, cmd, &state, &mut probe.bar)
+                        && matches!(cmd, Transport::Seek(_) | Transport::SeekFraction(_))
+                    {
+                        progress.bar_seconds = None;
+                        progress.bar_percent = None;
+                        progress.timeline = None;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
         }
-        if let Some(mgr) = &manager {
-            if let Ok(current) = mgr.GetCurrentSession() {
-                let key = source(&current);
-                if key != last_system
-                    && active(&current)
+        let poll = Instant::now() >= poll_at;
+        if !poll && pending == 0 && !commanded && step == 0 {
+            thread::park_timeout(poll_at.saturating_duration_since(Instant::now()));
+            continue;
+        }
+        if sessions.is_none() {
+            sessions = Sessions::open(&wake).ok();
+        }
+        let Some(sessions) = &sessions else {
+            poll_at = Instant::now() + Duration::from_secs(5);
+            continue;
+        };
+        let mgr = &sessions.manager;
+        let now = start.elapsed().as_secs_f64();
+        let mut switched = 0;
+        let mut changed = false;
+        if Instant::now() >= select_at || step != 0 || pending & (SOURCE | CURRENT) != 0 {
+            let current = mgr.GetCurrentSession().ok();
+            if let Some(s) = &current {
+                let key = source(s);
+                if (pending & CURRENT != 0 || key != last_system)
                     && pinned.as_ref().is_some_and(|p| source(p) != key)
+                    && active(s)
                 {
                     pinned = None;
                 }
                 last_system = key;
+            } else {
+                last_system.clear();
             }
-            session = selection(mgr, &mut pinned, step);
-            step = 0;
-            let now = start.elapsed().as_secs_f64();
-            let next = session
-                .as_ref()
-                .and_then(|s| snapshot(s, &state, now, &mut bar, &mut retry, &mut progress).ok())
-                .unwrap_or_default();
-            if next.available() || state.available() {
-                state = next;
-                if tx.send(state.clone()).is_err() {
-                    break;
+            let previous = selected.as_ref().map(|s| &s.session);
+            let session = selection(mgr, current.as_ref(), previous, &mut pinned, step);
+            changed = previous != session.as_ref();
+            if changed {
+                selected = session.map(|s| Selected::new(s, &wake));
+                probe = Probe::default();
+                progress = Progress::default();
+                metadata = Metadata::default();
+                if step != 0 && pinned.is_some() {
+                    switched = step;
+                    switch_at = now;
                 }
+            }
+            // Re-enumerate only on notifications, Ctrl+wheel and a slow fallback
+            // for providers that don't publish changes to the session list.
+            select_at = Instant::now()
+                + Duration::from_secs(if sessions.current.is_some() && sessions.list.is_some() {
+                    3
+                } else {
+                    1
+                });
+        }
+        let empty = Media::default();
+        let previous = if changed { &empty } else { &state };
+        let next = if let Some(s) = &selected {
+            match snapshot(
+                s,
+                previous,
+                now,
+                &mut probe,
+                &mut progress,
+                &mut metadata,
+                pending & METADATA != 0,
+            ) {
+                Ok(m) => m,
+                Err(_) => {
+                    select_at = Instant::now();
+                    Media::default()
+                }
+            }
+        } else {
+            Media::default()
+        };
+        let playing_changed = next.playing != state.playing;
+        if (next.available() || state.available()) && (changed || needs_update(&state, &next)) {
+            // Keep comparing against the UI's clock; sub-threshold discrepancies
+            // must eventually accumulate into a correction, not drift forever.
+            state = next;
+            if tx
+                .send(Update {
+                    track: state.clone(),
+                    switched,
+                })
+                .is_err()
+            {
+                break;
             }
         }
-        let ms = if state.playing {
-            500
-        } else if manager.is_some() {
-            1000
-        } else {
-            5000
-        };
-        match rx.recv_timeout(Duration::from_millis(ms)) {
-            Ok(Transport::Switch(n)) => step = n,
-            Ok(cmd) => {
-                if let Some(s) = &session {
-                    // A denied command must not skip a different application's track.
-                    let _ = transport(s, cmd, &state, &mut bar);
-                } else {
-                    media_key(cmd);
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => {}
+        if poll || changed || playing_changed {
+            poll_at =
+                Instant::now() + Duration::from_millis(if state.playing { 250 } else { 1000 });
         }
     }
 }
@@ -601,6 +899,32 @@ mod tests {
         assert_eq!(seek_fraction(Transport::SeekFraction(f64::NAN), 0.), None);
     }
     #[test]
+    fn predicted_playback_skips_duplicate_frames_but_republishes_corrections_and_late_artwork() {
+        let m = Media {
+            playing: true,
+            rate: 1.5,
+            stamp: 2.,
+            position: 4.,
+            duration: 70.,
+            ..Default::default()
+        };
+        let mut next = Media {
+            stamp: 4.,
+            position: 7.,
+            ..m.clone()
+        };
+        assert!(!needs_update(&m, &next));
+        next.position = 7.05;
+        assert!(needs_update(&m, &next));
+        next.position = 7.;
+        next.cover = Some(Arc::new(Pixmap::new(1, 1).unwrap()));
+        assert!(needs_update(&m, &next));
+        let shown = next.clone();
+        assert!(!needs_update(&shown, &next));
+        next.playing = false;
+        assert!(needs_update(&shown, &next));
+    }
+    #[test]
     fn timeline_without_new_timestamp_stays_still_on_pause_and_resumes() {
         let mut progress = Progress::default();
         let mut current = Media {
@@ -639,6 +963,7 @@ mod tests {
         assert!(m.seekable);
         assert_eq!(position_in_track(m.position, m.duration), 18.);
         assert_eq!(m.duration, 0.);
+        assert_eq!(m.progress(10.), 0.09);
         let mut next = Media {
             stamp: 11.,
             ..m.clone()
@@ -652,6 +977,44 @@ mod tests {
         progress.bar(Some(90), Some(47), &next, &mut seeked);
         assert_eq!(seeked.duration, 200.);
         assert_eq!(position_in_track(300., seeked.duration), 200.);
+    }
+    #[test]
+    fn transient_bar_loss_does_not_reset_the_track_or_seek_an_unrelated_session() {
+        let mut progress = Progress::default();
+        let empty = Media {
+            source: "Telegram".into(),
+            source_name: "Telegram".into(),
+            live_without_timeline: true,
+            playing: true,
+            rate: 1.,
+            ..Default::default()
+        };
+        let mut song = Media {
+            title: "Эфир".into(),
+            ..empty.clone()
+        };
+        progress.bar(Some(4), Some(7), &Media::default(), &mut song);
+        for i in 1..=2 {
+            let mut missed = Media {
+                stamp: i as f64 / 4.,
+                ..empty.clone()
+            };
+            assert!(progress.retain_bar(&song, &mut missed));
+            assert_eq!(missed.name(), "Эфир");
+            assert_eq!(missed.progress(missed.stamp), 0.07);
+            song = missed;
+        }
+        let mut other = Media {
+            source: "another".into(),
+            ..empty.clone()
+        };
+        assert!(!progress.retain_bar(&song, &mut other));
+        let mut missing = empty;
+        assert!(!progress.retain_bar(&song, &mut missing));
+        assert!(missing.available() && !missing.seekable);
+        assert_eq!(missing.name(), "Telegram");
+        assert_eq!(missing.at(15.), 0.);
+        assert_eq!(missing.progress(15.), 0.);
     }
     #[test]
     fn artwork_crops_before_scaling_and_premultiplies_alpha() {

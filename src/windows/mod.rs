@@ -23,6 +23,8 @@ impl Drop for Apartment {
     }
 }
 pub mod audio;
+mod clipboard;
+mod downloads;
 mod glass;
 pub mod graphics;
 mod instance;
@@ -78,14 +80,9 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
 }
 
 fn probe(path: &std::path::Path) -> Result<(), String> {
-    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
     let _apt = Apartment::mta().map_err(|e| e.to_string())?;
     let audio = audio::probe().ok();
-    let media = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-        .and_then(|request| request.join())
-        .and_then(|m| m.GetSessions())
-        .and_then(|list| list.Size())
-        .ok();
+    let media = media::probe().ok();
     let screens = system::monitors();
     let check = serde_json::json!({
         "displays":screens.len(),
@@ -93,7 +90,9 @@ fn probe(path: &std::path::Path) -> Result<(), String> {
         "audio_endpoint":audio.map(|v|v.0),
         "audio_sessions":audio.map(|v|v.1),
         "volume_events":audio.map(|v|v.2),
-        "media_sessions":media,
+        "media_sessions":media.map(|v|v.0),
+        "session_events":media.map(|v|v.1),
+        "media_events":media.and_then(|v|v.2),
         "quiet_hours_available":system::focus().is_some(),
         "has_battery":system::battery().is_some(),
     });

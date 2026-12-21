@@ -44,47 +44,50 @@ pub fn caption(process: &str, title: &str) -> Option<Activity> {
 pub fn bytes(n: u64) -> String {
     if n < 1 << 20 {
         format!("{} КБ", n / 1024)
-    } else if n < 1 << 30 {
-        format!("{:.1} МБ", n as f64 / 1048576.)
     } else {
-        format!("{:.1} ГБ", n as f64 / 1073741824.)
+        let (divisor, unit) = if n < 1 << 30 {
+            (1048576., "МБ")
+        } else {
+            (1073741824., "ГБ")
+        };
+        let amount = ((n as f64 / divisor) * 10.).round() / 10.;
+        format!("{amount} {unit}")
     }
 }
 
 #[derive(Default)]
 pub struct Downloads(HashMap<PathBuf, (u64, SystemTime)>);
 impl Downloads {
-    pub fn read(&mut self, folder: &Path, now: SystemTime) -> Vec<Activity> {
-        let mut next = HashMap::new();
-        let mut tasks = vec![];
-        let Ok(files) = folder.read_dir() else {
-            self.0.clear();
-            return tasks;
-        };
-        for item in files.flatten() {
-            let p = item.path();
-            if !matches!(
-                p.extension()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "crdownload" | "part" | "download"
-            ) {
-                continue;
+    pub fn read(&mut self, folder: &Path, now: SystemTime, discover: bool) -> Vec<Activity> {
+        if discover && let Ok(files) = folder.read_dir() {
+            for item in files.flatten() {
+                let p = item.path();
+                if p.extension().is_some_and(|s| {
+                    ["crdownload", "part", "download"]
+                        .iter()
+                        .any(|ext| s.eq_ignore_ascii_case(ext))
+                }) {
+                    self.0.entry(p).or_insert((0, SystemTime::UNIX_EPOCH));
+                }
             }
-            let Ok(meta) = item.metadata() else { continue };
+        }
+        let mut tasks = vec![];
+        self.0.retain(|p, (size, seen)| {
+            let Ok(meta) = p.metadata() else { return false };
             if !meta.is_file() {
-                continue;
+                return false;
             }
             let n = meta.len();
-            let mut last = meta.modified().unwrap_or(now);
-            if let Some((old, seen)) = self.0.get(&p) {
-                last = if *old == n { last.max(*seen) } else { now };
-            }
-            let age = now.duration_since(last).unwrap_or_default().as_secs();
-            if age <= 30 {
-                let waiting = age > 5;
+            let modified = meta.modified().unwrap_or(now);
+            *seen = if *seen != SystemTime::UNIX_EPOCH && *size != n {
+                now
+            } else {
+                modified.max(*seen)
+            };
+            *size = n;
+            let age = now.duration_since(*seen).unwrap_or_default();
+            if age <= std::time::Duration::from_secs(30) {
+                let waiting = age > std::time::Duration::from_secs(5);
                 tasks.push(Activity {
                     name: p.file_stem().unwrap_or_default().to_string_lossy().into(),
                     detail: if waiting {
@@ -99,9 +102,8 @@ impl Downloads {
                     waiting,
                 });
             }
-            next.insert(p, (n, last));
-        }
-        self.0 = next;
+            true
+        });
         tasks.sort_by(|a, b| a.name.cmp(&b.name));
         tasks
     }
@@ -130,7 +132,7 @@ mod tests {
         fs::write(&path, b"abc").unwrap();
         let now = SystemTime::now();
         let mut d = Downloads::default();
-        let mut at = |n| d.read(&dir, now + Duration::from_secs(n));
+        let mut at = |n| d.read(&dir, now + Duration::from_secs(n), n == 0);
         assert_eq!(at(0)[0].name, "test.bin");
         assert!(at(7)[0].waiting);
         assert!(at(120).is_empty());
